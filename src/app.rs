@@ -1,0 +1,2021 @@
+use crate::agent::{self, Live};
+use crate::auth::{self, Tokens};
+use crate::cfg::{self, Cfg, Conn};
+use crate::context::{self, CtxItem, Note};
+use crate::rich::{self, Fmt};
+use crate::rm::{s, Client, Err};
+use crate::store::{Assoc, Store};
+use crate::tree::Tree;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui::DefaultTerminal;
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, PartialEq)]
+pub enum View {
+    Conns,
+    Issues,
+    Detail,
+    Agents,
+}
+
+#[derive(Clone)]
+pub struct Filters {
+    pub project: Option<(i64, String)>,
+    pub query: Option<(i64, String, Option<i64>)>,
+    pub search: Option<String>,
+    pub status: String, // open | closed | * | <id>
+    pub mine: bool,
+    pub sort: Option<(String, bool)>, // (field, descending)
+    pub group: Option<String>,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters { project: None, query: None, search: None, status: "open".into(), mine: true, sort: None, group: None }
+    }
+}
+
+pub const SORT_FIELDS: [(&str, &str); 13] = [
+    ("id", "#"),
+    ("subject", "Subject"),
+    ("status", "Status"),
+    ("priority", "Priority"),
+    ("tracker", "Tracker"),
+    ("project", "Project"),
+    ("assigned_to", "Assignee"),
+    ("author", "Author"),
+    ("updated_on", "Updated"),
+    ("created_on", "Created"),
+    ("due_date", "Due date"),
+    ("start_date", "Start date"),
+    ("done_ratio", "% done"),
+];
+pub const GROUP_FIELDS: [(&str, &str); 8] = [("status", "Status"), ("project", "Project"), ("tracker", "Tracker"), ("priority", "Priority"), ("assigned_to", "Assignee"), ("author", "Author"), ("fixed_version", "Target version"), ("category", "Category")];
+
+pub fn field_label(list: &[(&str, &str)], k: &str) -> String {
+    list.iter().find(|x| x.0 == k).map(|x| x.1.to_string()).unwrap_or_else(|| k.to_string())
+}
+
+fn group_label(key: &str, i: &Value) -> String {
+    let v = s(&i[key]["name"]);
+    if v.is_empty() { "(none)".into() } else { v }
+}
+
+#[derive(Clone)]
+pub enum RowKind {
+    Group(String, usize, bool), // label, issues on this page, collapsed
+    Issue(usize),
+}
+
+pub struct Issues {
+    pub items: Vec<Value>,
+    pub rows: Vec<RowKind>,
+    pub collapsed: HashSet<String>,
+    pub total: usize,
+    pub offset: usize,
+    pub sel: usize,
+    pub stale: bool,
+    pub top: Cell<usize>,
+}
+
+pub struct Field {
+    pub label: String,
+    pub val: String,
+    pub secret: bool,
+}
+pub enum FormKind {
+    NewConn,
+    Search,
+    Download(String, String),
+}
+pub struct Form {
+    pub title: String,
+    pub help: String,
+    pub fields: Vec<Field>,
+    pub sel: usize,
+    pub kind: FormKind,
+}
+
+#[derive(Clone)]
+pub enum PickKind {
+    Query,
+    StatusFilter,
+    Sort,
+    Group,
+    Status,
+    Priority,
+    Assignee,
+    Agent,
+    Relink(i64),
+    DeleteConn(String),
+    Attachment,
+}
+pub struct Pick {
+    pub title: String,
+    pub items: Vec<(String, String)>,
+    pub sel: usize, // index into visible
+    pub kind: PickKind,
+    pub filter: String,
+    pub filtering: bool,
+    pub top: Cell<usize>,
+}
+
+impl Pick {
+    pub fn new(title: impl Into<String>, items: Vec<(String, String)>, kind: PickKind) -> Pick {
+        Pick { title: title.into(), items, sel: 0, kind, filter: String::new(), filtering: false, top: Cell::new(0) }
+    }
+    pub fn visible(&self) -> Vec<usize> {
+        let f = self.filter.to_lowercase();
+        (0..self.items.len()).filter(|&i| f.is_empty() || self.items[i].0.to_lowercase().contains(&f)).collect()
+    }
+}
+
+pub enum EdKind {
+    Note,
+}
+pub struct Editor {
+    pub title: String,
+    pub buf: String,
+    pub kind: EdKind,
+}
+
+#[derive(Clone)]
+pub enum Target {
+    New(String),
+    Existing(Live),
+}
+pub struct Ctx {
+    pub items: Vec<CtxItem>,
+    pub sel: usize,
+    pub redact: bool,
+    pub budget: usize,
+    pub target: Target,
+    pub scroll: u16,
+    pub att_dir: String,
+}
+
+pub enum Modal {
+    None,
+    Form(Form),
+    Pick(Pick),
+    Tree(Tree),
+    Editor(Editor),
+    Ctx(Ctx),
+    Wait(String),
+    Help,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Chip {
+    Project,
+    Query,
+    Search,
+    Status,
+    Mine,
+    Sort,
+    Group,
+}
+
+/// Click targets registered while drawing (last registered wins).
+#[derive(Clone, Debug)]
+pub enum Hit {
+    None,
+    ListArea,
+    DetailArea,
+    Row(usize),
+    Header(String),
+    Chip(Chip, bool), // bool: the ✕
+    Tab(usize),
+    PickArea,
+    PickRow(usize),
+    TreeArea,
+    TreeRow(usize),
+    TreeArrow(usize),
+    ConnRow(usize),
+    AgentRow(usize),
+    Key(KeyCode),
+    Page(i32),
+    Divider,
+    IssueLink(i64),
+}
+
+#[derive(Clone)]
+pub struct Detail {
+    pub id: i64,
+    pub issue: Value,
+    pub notes: Vec<Note>,
+    pub tab: usize,
+    pub scroll: u16,
+    pub updated: String,
+    pub link_sel: Option<usize>,
+}
+
+enum OMsg {
+    Url(String),
+    Done(Result<Tokens, String>),
+}
+struct Oauth {
+    rx: Receiver<OMsg>,
+    cancel: Arc<AtomicBool>,
+    name: String,
+}
+
+pub struct App {
+    pub cfg: Cfg,
+    pub store: Option<Store>,
+    pub client: Option<Client>,
+    pub user: String,
+    pub view: View,
+    pub modal: Modal,
+    pub conn_sel: usize,
+    pub filters: Filters,
+    pub issues: Issues,
+    pub detail: Option<Detail>,
+    pub statuses: Vec<(i64, String)>,
+    pub priorities: Vec<(i64, String)>,
+    pub msg: (String, bool),
+    pub busy: Option<String>,
+    pub expanded: Option<bool>,
+    pub live: Vec<Live>,
+    pub arow_sel: usize,
+    pub workspace: String,
+    pub draft_note: String,
+    /// Issues visited through links, so Back can return.
+    pub nav: Vec<i64>,
+    /// Selection the linked issue was opened from; while it stays selected the pane keeps showing the linked issue.
+    pinned_for: Option<i64>,
+    /// Why the selected issue could not be loaded (shown in the pane, e.g. permission denied).
+    pub detail_err: Option<(i64, String)>,
+    /// `#123` links in the detail pane as last drawn: (issue id, first line).
+    pub links: RefCell<Vec<(i64, usize)>>,
+    pub detail_h: Cell<usize>,
+    pub max_scroll: Cell<usize>,
+    pub fmt: Fmt,
+    pub split: u16,
+    dragging: bool,
+    pub split_area: Cell<(u16, u16)>,
+    pub page_rows: Cell<usize>,
+    loaded_ps: usize,
+    pub hits: RefCell<Vec<(Rect, Hit)>>,
+    rcache: RefCell<HashMap<u64, Vec<Line<'static>>>>,
+    projects: Option<(String, Vec<(i64, String, String, Option<i64>)>)>,
+    last_click: Option<(Instant, u16, u16)>,
+    pending: Option<(Instant, i64)>,
+    dcache: HashMap<i64, Detail>,
+    dirty: bool,
+    creds: HashMap<String, bool>,
+    term: Option<DefaultTerminal>,
+    oauth: Option<Oauth>,
+    quit: bool,
+}
+
+fn contains(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+impl App {
+    pub fn new(term: DefaultTerminal) -> App {
+        let cfg = Cfg::load();
+        let (store, err) = match Store::open() {
+            Ok(s) => (Some(s), String::new()),
+            Err(e) => (None, format!("local state unavailable: {e}")),
+        };
+        let ws = agent::workspace();
+        let fmt = Fmt::parse(&cfg.text_format);
+        let split = cfg.split.clamp(20, 80);
+        App {
+            cfg,
+            store,
+            client: None,
+            user: String::new(),
+            view: View::Conns,
+            modal: Modal::None,
+            conn_sel: 0,
+            filters: Filters::default(),
+            issues: Issues { items: vec![], rows: vec![], collapsed: HashSet::new(), total: 0, offset: 0, sel: 0, stale: false, top: Cell::new(0) },
+            detail: None,
+            statuses: vec![],
+            priorities: vec![],
+            msg: (err.clone(), !err.is_empty()),
+            busy: None,
+            expanded: None,
+            live: vec![],
+            arow_sel: 0,
+            workspace: if ws.is_empty() { "local".into() } else { ws },
+            draft_note: String::new(),
+            nav: vec![],
+            pinned_for: None,
+            detail_err: None,
+            links: RefCell::new(vec![]),
+            detail_h: Cell::new(0),
+            max_scroll: Cell::new(0),
+            fmt,
+            split,
+            dragging: false,
+            split_area: Cell::new((0, 0)),
+            page_rows: Cell::new(0),
+            loaded_ps: 0,
+            hits: RefCell::new(vec![]),
+            rcache: RefCell::new(HashMap::new()),
+            projects: None,
+            last_click: None,
+            pending: None,
+            dcache: HashMap::new(),
+            dirty: true,
+            creds: HashMap::new(),
+            term: Some(term),
+            oauth: None,
+            quit: false,
+        }
+    }
+
+    pub fn ok(&mut self, m: impl Into<String>) {
+        self.msg = (m.into(), false);
+    }
+    pub fn fail(&mut self, m: impl Into<String>) {
+        self.msg = (m.into(), true);
+    }
+    pub fn redraw(&mut self) {
+        if let Some(mut t) = self.term.take() {
+            let _ = t.draw(|f| crate::ui::draw(f, self));
+            self.term = Some(t);
+        }
+        self.dirty = false;
+    }
+    fn busy(&mut self, m: &str) {
+        self.busy = Some(m.to_string());
+        self.redraw();
+    }
+    /// Rows that fit the list pane (unless `fixed_page_size` is set in the config).
+    pub fn page_size(&self) -> usize {
+        if let Some(n) = self.cfg.fixed_page_size {
+            return n.clamp(5, 500);
+        }
+        match self.page_rows.get() {
+            0 => 25,
+            n => n.clamp(5, 500),
+        }
+    }
+
+    /// Rendered (or raw) text, cached by content + format + mode so the draw loop stays cheap.
+    pub fn rendered(&self, text: &str, width: usize) -> Vec<Line<'static>> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (text, self.fmt.name(), width).hash(&mut h);
+        let k = h.finish();
+        if let Some(l) = self.rcache.borrow().get(&k) {
+            return l.clone();
+        }
+        let l = rich::render(text, self.fmt, true, width);
+        let mut c = self.rcache.borrow_mut();
+        if c.len() > 300 {
+            c.clear();
+        }
+        c.insert(k, l.clone());
+        l
+    }
+
+    pub fn run(&mut self) {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste, event::EnableMouseCapture);
+        self.redraw();
+        self.refresh_creds();
+        if !self.cfg.active.is_empty() && self.cfg.conn(&self.cfg.active).is_some() {
+            let n = self.cfg.active.clone();
+            self.activate(&n);
+            self.follow();
+        }
+        self.dirty = true;
+        while !self.quit {
+            if self.dirty {
+                self.redraw();
+            }
+            let ps = self.page_size();
+            if self.client.is_some() && self.loaded_ps != 0 && ps != self.loaded_ps && matches!(self.view, View::Issues | View::Detail) && matches!(self.modal, Modal::None) {
+                self.issues.offset = self.issues.offset / ps * ps; // window resized: refit the page
+                self.load_issues();
+                self.dirty = true;
+            }
+            if self.oauth.is_some() {
+                self.poll_oauth();
+                self.dirty = true;
+            }
+            if let Some((t, id)) = self.pending {
+                if t.elapsed() >= Duration::from_millis(250) {
+                    self.pending = None;
+                    if self.cur_id() == Some(id) && matches!(self.modal, Modal::None) {
+                        self.load_detail(id, true, false);
+                    }
+                    self.dirty = true;
+                }
+            }
+            if event::poll(Duration::from_millis(100)).unwrap_or(false) {
+                match event::read() {
+                    Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => self.key(k),
+                    Ok(Event::Mouse(m)) => self.mouse(m),
+                    Ok(Event::Paste(t)) => self.paste(&t),
+                    _ => {}
+                }
+                self.dirty = true; // after the handler: busy() redraws inside it and clears the flag
+            }
+        }
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste, event::DisableMouseCapture);
+    }
+
+    // ---------- connections / auth ----------
+
+    pub fn conn_ok(&self, c: &Conn) -> bool {
+        self.creds.get(&c.name).copied().unwrap_or(false)
+    }
+
+    /// Credential presence is cached: the OS store is never queried from the draw path.
+    fn refresh_creds(&mut self) {
+        self.creds = self.cfg.connections.iter().map(|c| (c.name.clone(), cfg::secret_get(&c.name, if c.auth == "apikey" { "api_key" } else { "tokens" }).is_some())).collect();
+    }
+
+    fn activate(&mut self, name: &str) {
+        let Some(conn) = self.cfg.conn(name).cloned() else { return };
+        self.busy(&format!("Connecting to {}…", conn.name));
+        let r = Client::new(&conn).and_then(|c| c.get("/users/current.json", &[]).map_err(|e| e.to_string()).map(|u| (c, u)));
+        self.busy = None;
+        match r {
+            Ok((c, u)) => {
+                self.user = format!("{} {}", s(&u["user"]["firstname"]), s(&u["user"]["lastname"])).trim().to_string();
+                self.client = Some(c);
+                self.cfg.active = name.to_string();
+                let _ = self.cfg.save();
+                self.statuses = self.enums("/issue_statuses.json", "issue_statuses");
+                self.priorities = self.enums("/enumerations/issue_priorities.json", "issue_priorities");
+                self.detail = None;
+                self.projects = None;
+                self.filters = Filters::default();
+                self.issues.offset = 0;
+                self.view = View::Issues;
+                self.ok(format!("Connected to {} as {}", name, self.user));
+                self.load_issues();
+            }
+            Err(e) => {
+                self.client = None;
+                self.view = View::Conns;
+                self.fail(format!("{name}: {e}"));
+            }
+        }
+    }
+
+    fn enums(&self, path: &str, key: &str) -> Vec<(i64, String)> {
+        self.client
+            .as_ref()
+            .and_then(|c| c.get(path, &[]).ok())
+            .map(|v| v[key].as_array().cloned().unwrap_or_default().iter().map(|x| (x["id"].as_i64().unwrap_or(0), s(&x["name"]))).collect())
+            .unwrap_or_default()
+    }
+
+    fn start_login(&mut self, name: &str) {
+        let Some(conn) = self.cfg.conn(name).cloned() else { return };
+        let Some(secret) = cfg::secret_get(name, "client_secret") else {
+            return self.fail("No client secret stored; delete and re-add the connection");
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let tx2 = tx.clone();
+        std::thread::spawn(move || {
+            let r = auth::login(&conn, &secret, c2, |u| {
+                let _ = tx.send(OMsg::Url(u));
+            });
+            let _ = tx2.send(OMsg::Done(r));
+        });
+        self.oauth = Some(Oauth { rx, cancel, name: name.to_string() });
+        self.modal = Modal::Wait("Opening browser for authorization…".into());
+    }
+
+    fn poll_oauth(&mut self) {
+        let mut done = None;
+        if let Some(o) = &self.oauth {
+            while let Ok(m) = o.rx.try_recv() {
+                match m {
+                    OMsg::Url(u) => self.modal = Modal::Wait(format!("Authorize in the browser (opened automatically). If it did not open, visit:\n\n{u}\n\nEsc cancels.")),
+                    OMsg::Done(r) => done = Some((o.name.clone(), r)),
+                }
+            }
+        }
+        if let Some((name, r)) = done {
+            self.oauth = None;
+            self.modal = Modal::None;
+            match r {
+                Ok(t) => match cfg::secret_set(&name, "tokens", &serde_json::to_string(&t).unwrap_or_default()) {
+                    Ok(_) => {
+                        self.refresh_creds();
+                        self.activate(&name)
+                    }
+                    Err(e) => self.fail(format!("cannot store token in OS credential store: {e}")),
+                },
+                Err(e) => self.fail(format!("login failed: {e}")),
+            }
+        }
+    }
+
+    // ---------- issue list ----------
+
+    fn sort_param(&self) -> String {
+        let mut p = vec![];
+        if let Some(g) = &self.filters.group {
+            p.push(g.clone());
+        }
+        match &self.filters.sort {
+            Some((f, desc)) => p.push(format!("{f}{}", if *desc { ":desc" } else { "" })),
+            None => p.push("updated_on:desc".into()),
+        }
+        p.join(",")
+    }
+
+    /// A linked issue is open and the list selection that it was opened from has not moved.
+    pub fn pinned(&self) -> bool {
+        self.pinned_for.is_some() && self.pinned_for == self.cur_id()
+    }
+
+    pub fn cur_id(&self) -> Option<i64> {
+        match self.issues.rows.get(self.issues.sel)? {
+            RowKind::Issue(i) => self.issues.items.get(*i)?["id"].as_i64(),
+            _ => None,
+        }
+    }
+    pub fn cur_issue(&self) -> Option<&Value> {
+        match self.issues.rows.get(self.issues.sel)? {
+            RowKind::Issue(i) => self.issues.items.get(*i),
+            _ => None,
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        let is = &mut self.issues;
+        let g = if self.filters.search.is_some() { None } else { self.filters.group.clone() };
+        let mut rows = vec![];
+        match g {
+            None => rows.extend((0..is.items.len()).map(RowKind::Issue)),
+            Some(key) => {
+                let mut groups: Vec<(String, Vec<usize>)> = vec![];
+                for (i, it) in is.items.iter().enumerate() {
+                    let l = group_label(&key, it);
+                    match groups.last_mut() {
+                        Some((gl, v)) if *gl == l => v.push(i),
+                        _ => groups.push((l, vec![i])),
+                    }
+                }
+                for (l, v) in groups {
+                    let col = is.collapsed.contains(&l);
+                    rows.push(RowKind::Group(l, v.len(), col));
+                    if !col {
+                        rows.extend(v.into_iter().map(RowKind::Issue));
+                    }
+                }
+            }
+        }
+        is.rows = rows;
+        is.sel = is.sel.min(is.rows.len().saturating_sub(1));
+    }
+
+    pub fn load_issues(&mut self) {
+        if self.client.is_none() {
+            return;
+        }
+        let keep = self.cur_id();
+        self.busy("Loading issues…");
+        let f = self.filters.clone();
+        let (off, lim) = (self.issues.offset, self.page_size());
+        self.loaded_ps = lim;
+        let c = self.client.as_ref().unwrap();
+        let mut q: Vec<(&str, String)> = vec![];
+        let r: Result<(Vec<Value>, usize), Err> = match &f.search {
+            Some(t) if t.trim().trim_start_matches('#').parse::<i64>().is_ok() => {
+                q.push(("issue_id", t.trim().trim_start_matches('#').to_string()));
+                q.push(("status_id", "*".into()));
+                c.list("/issues.json", "issues", &q, off, lim)
+            }
+            Some(t) => {
+                q.push(("q", t.clone()));
+                q.push(("issues", "1".into()));
+                let path = f.project.as_ref().map(|p| format!("/projects/{}/search.json", p.0)).unwrap_or_else(|| "/search.json".into());
+                c.list(&path, "results", &q, off, lim).map(|(r, n)| {
+                    (r.into_iter().map(|x| json!({"id": x["id"], "subject": x["title"], "project": {"name": ""}, "status": {"name": ""}, "updated_on": x["datetime"], "description": x["description"]})).collect(), n)
+                })
+            }
+            None => {
+                if let Some((id, _, qp)) = &f.query {
+                    q.push(("query_id", id.to_string()));
+                    if let Some(p) = qp.or(f.project.as_ref().map(|p| p.0)) {
+                        q.push(("project_id", p.to_string()));
+                    }
+                } else {
+                    q.push(("status_id", f.status.clone()));
+                    if f.mine {
+                        q.push(("assigned_to_id", "me".into()));
+                    }
+                    if let Some(p) = &f.project {
+                        q.push(("project_id", p.0.to_string()));
+                    }
+                }
+                q.push(("sort", self.sort_param()));
+                c.list("/issues.json", "issues", &q, off, lim)
+            }
+        };
+        self.busy = None;
+        match r {
+            Ok((items, total)) => {
+                self.issues.items = items;
+                self.issues.total = total;
+                self.issues.stale = false;
+                self.issues.sel = 0;
+                self.rebuild_rows();
+                if let Some(id) = keep {
+                    if let Some(p) = self.issues.rows.iter().position(|r| matches!(r, RowKind::Issue(i) if self.issues.items[*i]["id"].as_i64() == Some(id))) {
+                        self.issues.sel = p;
+                    }
+                }
+                self.msg = (String::new(), false);
+            }
+            Err(e) => {
+                self.issues.stale = true;
+                self.fail(format!("Refresh failed, showing previous data: {e}"));
+            }
+        }
+    }
+
+    /// Filters changed: back to page one and reload.
+    fn refilter(&mut self) {
+        self.issues.offset = 0;
+        self.issues.sel = 0;
+        self.view = View::Issues;
+        self.load_issues();
+    }
+
+    fn goto_page(&mut self, delta: i32) {
+        let ps = self.page_size() as i64;
+        let new = (self.issues.offset as i64 + delta as i64 * ps).clamp(0, (self.issues.total as i64 - 1).max(0) / ps * ps);
+        if new as usize != self.issues.offset {
+            self.issues.offset = new as usize;
+            self.issues.sel = 0;
+            self.load_issues();
+        }
+    }
+
+    fn toggle_sort(&mut self, field: &str) {
+        let first_desc = matches!(field, "updated_on" | "created_on" | "id" | "done_ratio");
+        let cur = self.filters.sort.clone();
+        self.filters.sort = match cur {
+            Some((f, d)) if f == field => Some((f, !d)),
+            _ => Some((field.to_string(), first_desc)),
+        };
+        self.refilter();
+    }
+
+    fn toggle_group_row(&mut self) {
+        if let Some(RowKind::Group(l, _, col)) = self.issues.rows.get(self.issues.sel).cloned() {
+            if col { self.issues.collapsed.remove(&l) } else { self.issues.collapsed.insert(l) };
+            self.rebuild_rows();
+        }
+    }
+
+    fn resize_split(&mut self, d: i32) {
+        self.split = (self.split as i32 + d).clamp(20, 80) as u16;
+        self.cfg.split = self.split;
+        let _ = self.cfg.save();
+    }
+
+    /// Previous/next issue from the detail pane; crosses page edges.
+    fn step_issue(&mut self, dir: i32) {
+        let n = self.issues.rows.len() as i32;
+        let mut i = self.issues.sel as i32 + dir;
+        while i >= 0 && i < n && !matches!(self.issues.rows[i as usize], RowKind::Issue(_)) {
+            i += dir;
+        }
+        if i >= 0 && i < n {
+            self.issues.sel = i as usize;
+        } else {
+            let before = self.issues.offset;
+            self.goto_page(dir);
+            if self.issues.offset == before {
+                return self.ok(if dir > 0 { "Last issue" } else { "First issue" });
+            }
+            let is_issue = |r: &RowKind| matches!(r, RowKind::Issue(_));
+            let p = if dir > 0 { self.issues.rows.iter().position(is_issue) } else { self.issues.rows.iter().rposition(is_issue) };
+            self.issues.sel = p.unwrap_or(0);
+        }
+        self.pending = None;
+        if let Some(id) = self.cur_id() {
+            let upd = self.cur_issue().map(|i| s(&i["updated_on"])).unwrap_or_default();
+            match self.dcache.get(&id).filter(|d| d.updated == upd).cloned() {
+                Some(d) => {
+                    let tab = self.detail.as_ref().map(|x| x.tab).unwrap_or(0);
+                    self.detail = Some(Detail { tab, scroll: 0, ..d });
+                }
+                None => self.load_detail(id, true, false),
+            }
+        }
+    }
+
+    fn clear_chip(&mut self, c: &Chip) {
+        match c {
+            Chip::Project => self.filters.project = None,
+            Chip::Query => self.filters.query = None,
+            Chip::Search => self.filters.search = None,
+            Chip::Status => self.filters.status = "open".into(),
+            Chip::Mine => self.filters.mine = false,
+            Chip::Sort => self.filters.sort = None,
+            Chip::Group => self.filters.group = None,
+        }
+        self.refilter();
+    }
+
+    fn open_chip(&mut self, c: &Chip) {
+        match c {
+            Chip::Project => self.pick_project(),
+            Chip::Query => self.pick_queries(),
+            Chip::Search => self.search_form(),
+            Chip::Status => self.pick_status_filter(),
+            Chip::Mine => {
+                self.filters.mine = !self.filters.mine;
+                self.refilter();
+            }
+            Chip::Sort => self.pick_sort(),
+            Chip::Group => self.pick_group(),
+        }
+    }
+
+    fn search_form(&mut self) {
+        let v = self.filters.search.clone().unwrap_or_default();
+        self.modal = Modal::Form(Form { title: "Search".into(), help: "Issue ID, or text (Redmine full-text search). Empty clears the search.".into(), fields: vec![Field { label: "Search".into(), val: v, secret: false }], sel: 0, kind: FormKind::Search });
+    }
+
+    fn pick_status_filter(&mut self) {
+        let mut items = vec![("open".to_string(), "open".to_string()), ("closed".into(), "closed".into()), ("all".into(), "*".into())];
+        items.extend(self.statuses.iter().map(|(i, n)| (n.clone(), i.to_string())));
+        self.modal = Modal::Pick(Pick::new("Status filter (ignored with a saved query)", items, PickKind::StatusFilter));
+    }
+
+    fn pick_sort(&mut self) {
+        let mut items = vec![("Default (Updated ↓)".to_string(), String::new())];
+        for (k, l) in SORT_FIELDS {
+            items.push((format!("{l} ↑"), format!("{k}:asc")));
+            items.push((format!("{l} ↓"), format!("{k}:desc")));
+        }
+        self.modal = Modal::Pick(Pick::new("Sort by", items, PickKind::Sort));
+    }
+
+    fn pick_group(&mut self) {
+        let mut items = vec![("(no grouping)".to_string(), String::new())];
+        items.extend(GROUP_FIELDS.iter().map(|(k, l)| (l.to_string(), k.to_string())));
+        self.modal = Modal::Pick(Pick::new("Group by", items, PickKind::Group));
+    }
+
+    fn pick_queries(&mut self) {
+        self.busy("Loading queries…");
+        let mut all = vec![];
+        let mut err = None;
+        for page in 0..10 {
+            match self.client.as_ref().map(|c| c.list("/queries.json", "queries", &[], page * 100, 100)) {
+                Some(Ok((q, total))) => {
+                    all.extend(q);
+                    if all.len() >= total {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    err = Some(e.to_string());
+                    break;
+                }
+                None => return,
+            }
+        }
+        self.busy = None;
+        match err {
+            Some(e) => self.fail(format!("Cannot load queries: {e}")),
+            None if all.is_empty() => self.fail("No saved queries visible to you"),
+            None => {
+                let items = all.iter().map(|x| (format!("{}{}", s(&x["name"]), if x["is_public"].as_bool() == Some(false) { "  (private)" } else { "" }), format!("{}|{}", x["id"], x["project_id"].as_i64().map(|p| p.to_string()).unwrap_or_default()))).collect();
+                self.modal = Modal::Pick(Pick::new("Saved queries", items, PickKind::Query));
+            }
+        }
+    }
+
+    fn pick_project(&mut self) {
+        let conn = self.cfg.active.clone();
+        if self.projects.as_ref().map(|p| p.0 != conn).unwrap_or(true) {
+            let mut all: Vec<(i64, String, String, Option<i64>)> = vec![];
+            let mut total = usize::MAX;
+            while all.len() < total && all.len() < 20000 {
+                self.busy(&format!("Loading projects {}{}…", all.len(), if total == usize::MAX { String::new() } else { format!("/{total}") }));
+                match self.client.as_ref().map(|c| c.list("/projects.json", "projects", &[], all.len(), 100)) {
+                    Some(Ok((p, t))) => {
+                        total = t;
+                        if p.is_empty() {
+                            break;
+                        }
+                        all.extend(p.iter().map(|x| (x["id"].as_i64().unwrap_or(0), s(&x["name"]), s(&x["identifier"]), x["parent"]["id"].as_i64())));
+                    }
+                    Some(Err(e)) => {
+                        self.busy = None;
+                        return self.fail(format!("Cannot load projects: {e}"));
+                    }
+                    None => return,
+                }
+            }
+            self.busy = None;
+            self.projects = Some((conn, all));
+        }
+        let raw = self.projects.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+        let mut t = Tree::new(raw);
+        if let Some((id, _)) = &self.filters.project {
+            let mut cur = t.nodes.iter().find(|n| n.id == *id).and_then(|n| n.parent);
+            while let Some(p) = cur {
+                t.expanded.insert(p);
+                cur = t.nodes.iter().find(|n| n.id == p).and_then(|n| n.parent);
+            }
+            if let Some(pos) = t.visible().iter().position(|&i| t.nodes[i].id == *id) {
+                t.sel = pos;
+            }
+        }
+        self.modal = Modal::Tree(t);
+    }
+
+    // ---------- issue detail ----------
+
+    pub fn open_issue(&mut self, id: i64, keep_tab: bool) {
+        self.load_detail(id, keep_tab, true);
+    }
+
+    /// Loads the full issue. `focus` moves keyboard focus to the detail pane; without it the pane just follows the list (Jira style).
+    pub fn load_detail(&mut self, id: i64, keep_tab: bool, focus: bool) {
+        if self.client.is_none() {
+            return;
+        }
+        if focus {
+            self.busy(&format!("Loading #{id}…"));
+        }
+        let Some(c) = self.client.as_ref() else { return };
+        let r = c.get(&format!("/issues/{id}.json"), &[("include", "journals,relations,children,attachments,allowed_statuses".into())]);
+        let v = match r {
+            Ok(v) => v,
+            Err(e) => {
+                self.busy = None;
+                self.detail_err = Some((id, e.to_string()));
+                return self.fail(format!("Cannot open #{id}: {e}"));
+            }
+        };
+        self.busy = None;
+        self.detail_err = None;
+        let issue = v["issue"].clone();
+        let notes = context::notes(&issue);
+        let (tab, scroll) = match (&self.detail, keep_tab) {
+            (Some(d), true) if d.id == id => (d.tab, d.scroll),
+            (Some(d), true) => (d.tab, 0), // another issue: stay on the same section
+            _ => (0, 0),
+        };
+        let updated = s(&issue["updated_on"]);
+        let d = Detail { id, issue, notes, tab, scroll, updated, link_sel: None };
+        self.dcache.insert(id, d.clone());
+        if self.dcache.len() > 60 {
+            self.dcache.retain(|k, _| *k == id);
+            self.dcache.insert(id, d.clone());
+        }
+        self.detail = Some(d);
+        if focus {
+            self.view = View::Detail;
+        }
+    }
+
+    /// Jira-style: the detail pane follows the selected row (cache first, then a debounced load).
+    fn follow(&mut self) {
+        if !matches!(self.view, View::Issues | View::Detail) || !matches!(self.modal, Modal::None) || !crate::ui::is_expanded(self) {
+            return;
+        }
+        let Some(id) = self.cur_id() else { return };
+        if self.pinned_for == Some(id) && self.detail.is_some() {
+            return; // a linked issue is open; moving the selection releases it
+        }
+        self.pinned_for = None;
+        if self.detail.as_ref().map(|d| d.id) == Some(id) || self.detail_err.as_ref().map(|e| e.0) == Some(id) {
+            self.pending = None;
+            return;
+        }
+        let upd = self.cur_issue().map(|i| s(&i["updated_on"])).unwrap_or_default();
+        if let Some(d) = self.dcache.get(&id).filter(|d| d.updated == upd).cloned() {
+            let tab = self.detail.as_ref().map(|x| x.tab).unwrap_or(0);
+            self.detail = Some(Detail { tab, scroll: 0, link_sel: None, ..d });
+            self.pending = None;
+        } else if self.pending.map(|p| p.1) != Some(id) {
+            self.pending = Some((Instant::now(), id));
+        }
+    }
+
+    /// Returns true when the issue changed on the server since it was loaded (and reloads it).
+    fn stale(&mut self) -> bool {
+        let Some(d) = &self.detail else { return false };
+        let (id, loaded) = (d.id, d.updated.clone());
+        self.busy("Checking for remote changes…");
+        let r = self.client.as_ref().map(|c| c.get(&format!("/issues/{id}.json"), &[]));
+        self.busy = None;
+        match r {
+            Some(Ok(v)) if s(&v["issue"]["updated_on"]) != loaded => {
+                self.open_issue(id, true);
+                self.fail("⚠ Issue changed on the server since you loaded it. Reloaded — review and repeat the change.");
+                true
+            }
+            Some(Err(e)) => {
+                self.fail(format!("Cannot verify issue state, change not applied: {e}"));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn write_issue(&mut self, fields: Value, what: &str) -> bool {
+        let Some(id) = self.detail.as_ref().map(|d| d.id) else { return false };
+        if self.stale() {
+            return false;
+        }
+        self.busy(&format!("Saving {what}…"));
+        let r = self.client.as_ref().map(|c| c.put(&format!("/issues/{id}.json"), json!({"issue": fields})));
+        self.busy = None;
+        match r {
+            Some(Ok(_)) => {
+                self.open_issue(id, true);
+                self.ok(format!("✓ {what} saved and reloaded from server"));
+                true
+            }
+            Some(Err(Err::Ambiguous(e))) => {
+                self.open_issue(id, true);
+                self.fail(format!("⚠ {what}: no answer ({e}). Issue reloaded — verify before repeating."));
+                false
+            }
+            Some(Err(e)) => {
+                self.fail(format!("{what} NOT saved: {e}"));
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn browse(&mut self, id: i64) {
+        if let Some(c) = &self.client {
+            let url = format!("{}/issues/{id}", c.conn.url.trim_end_matches('/'));
+            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let _ = std::process::Command::new(opener).arg(url).spawn();
+        }
+    }
+
+    // ---------- mouse ----------
+
+    fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        self.hits.borrow().iter().rev().find(|(r, _)| contains(*r, x, y)).map(|(_, h)| h.clone())
+    }
+
+    fn mouse(&mut self, m: MouseEvent) {
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                let (x, w) = self.split_area.get();
+                if w > 0 {
+                    self.split = ((m.column.saturating_sub(x) as u32 * 100) / w as u32).clamp(20, 80) as u16;
+                }
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
+                self.dragging = false;
+                self.cfg.split = self.split;
+                let _ = self.cfg.save();
+                return;
+            }
+            _ => {}
+        }
+        let Some(h) = self.hit_at(m.column, m.row) else { return };
+        if matches!(h, Hit::Divider) && m.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.dragging = true;
+            return;
+        }
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let dbl = self.last_click.map(|(t, x, y)| t.elapsed() < Duration::from_millis(450) && x == m.column && y == m.row).unwrap_or(false);
+                self.last_click = Some((Instant::now(), m.column, m.row));
+                self.click(h, dbl);
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let d: i32 = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+                self.wheel(h, d);
+            }
+            _ => {}
+        }
+        self.follow();
+    }
+
+    fn click(&mut self, h: Hit, dbl: bool) {
+        match h {
+            Hit::Key(c) => self.key(KeyEvent::new(c, KeyModifiers::NONE)),
+            Hit::Page(d) => self.goto_page(d),
+            Hit::Chip(c, x) => {
+                if x { self.clear_chip(&c) } else { self.open_chip(&c) }
+            }
+            Hit::Header(f) => self.toggle_sort(&f),
+            Hit::Row(i) => {
+                self.issues.sel = i.min(self.issues.rows.len().saturating_sub(1));
+                self.view = if self.view == View::Detail { View::Issues } else { self.view.clone() };
+                match self.issues.rows.get(self.issues.sel).cloned() {
+                    Some(RowKind::Group(..)) => self.toggle_group_row(),
+                    Some(RowKind::Issue(_)) if dbl => {
+                        if let Some(id) = self.cur_id() {
+                            self.open_issue(id, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Hit::ListArea => {
+                if self.view == View::Detail {
+                    self.view = View::Issues;
+                }
+            }
+            Hit::DetailArea => {
+                if self.view == View::Issues {
+                    match (self.cur_id(), self.detail.as_ref().map(|d| d.id)) {
+                        (Some(a), Some(b)) if a == b => self.view = View::Detail,
+                        (Some(a), _) => self.open_issue(a, false),
+                        _ => {}
+                    }
+                }
+            }
+            Hit::Tab(t) => {
+                if let Some(d) = self.detail.as_mut() {
+                    d.tab = t;
+                    d.scroll = 0;
+                }
+                if t == 2 {
+                    self.refresh_live();
+                }
+            }
+            Hit::PickRow(i) => {
+                if let Modal::Pick(p) = &mut self.modal {
+                    p.sel = i;
+                }
+                self.pick_choose();
+            }
+            Hit::TreeRow(i) => {
+                if let Modal::Tree(t) = &mut self.modal {
+                    t.sel = i;
+                }
+                if dbl {
+                    self.tree_choose();
+                }
+            }
+            Hit::TreeArrow(i) => {
+                if let Modal::Tree(t) = &mut self.modal {
+                    t.sel = i;
+                    if let Some(id) = t.current().map(|n| n.id) {
+                        t.toggle(id);
+                    }
+                }
+            }
+            Hit::ConnRow(i) => {
+                self.conn_sel = i;
+                if dbl {
+                    self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            }
+            Hit::AgentRow(i) => self.arow_sel = i,
+            Hit::IssueLink(id) => self.follow_link(id),
+            Hit::PickArea | Hit::TreeArea | Hit::Divider | Hit::None => {}
+        }
+    }
+
+    fn wheel(&mut self, h: Hit, d: i32) {
+        let mv = |sel: usize, n: usize| (sel as i32 + d).clamp(0, n.saturating_sub(1) as i32) as usize;
+        match (&mut self.modal, h) {
+            (Modal::Pick(p), _) => {
+                let n = p.visible().len();
+                p.sel = mv(p.sel, n);
+            }
+            (Modal::Tree(t), _) => {
+                let n = t.visible().len();
+                t.sel = mv(t.sel, n);
+            }
+            (Modal::None, Hit::DetailArea | Hit::Tab(_)) => {
+                if let Some(dt) = self.detail.as_mut() {
+                    dt.scroll = (dt.scroll as i32 + d).max(0) as u16;
+                }
+            }
+            (Modal::None, Hit::ListArea | Hit::Row(_) | Hit::Header(_)) => self.issues.sel = mv(self.issues.sel, self.issues.rows.len()),
+            _ => {}
+        }
+    }
+
+    // ---------- keys ----------
+
+    fn paste(&mut self, t: &str) {
+        match &mut self.modal {
+            Modal::Form(f) => {
+                let c: String = t.chars().filter(|c| !c.is_control()).collect();
+                f.fields[f.sel].val.push_str(&c);
+            }
+            Modal::Editor(e) => e.buf.push_str(&t.replace('\r', "")),
+            Modal::Pick(p) if p.filtering => p.filter.push_str(&t.replace(['\n', '\r'], "")),
+            Modal::Tree(tr) if tr.filtering => tr.filter.push_str(&t.replace(['\n', '\r'], "")),
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent) {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if !matches!(self.modal, Modal::None) {
+            return self.key_modal(k);
+        }
+        if let KeyCode::Char('?') = k.code {
+            self.modal = Modal::Help;
+            return;
+        }
+        match self.view {
+            View::Conns => self.key_conns(k),
+            View::Issues => self.key_issues(k),
+            View::Detail => self.key_detail(k),
+            View::Agents => self.key_agents(k),
+        }
+        self.follow();
+    }
+
+    fn global(&mut self, k: KeyEvent) -> bool {
+        match k.code {
+            KeyCode::Char('Q') => self.quit = true,
+            KeyCode::Char('C') => self.view = View::Conns,
+            KeyCode::Char('g') if self.client.is_some() => {
+                self.refresh_live();
+                self.arow_sel = 0;
+                self.view = View::Agents;
+            }
+            KeyCode::Char('e') => self.expanded = Some(!crate::ui::is_expanded(self)),
+            KeyCode::Char('F') => {
+                self.fmt = self.fmt.next();
+                self.cfg.text_format = self.fmt.name().into();
+                let _ = self.cfg.save();
+                self.ok(format!("Text format: {}", self.fmt.name()));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_conns(&mut self, k: KeyEvent) {
+        let n = self.cfg.connections.len();
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.conn_sel = (self.conn_sel + 1).min(n - 1),
+            KeyCode::Up | KeyCode::Char('k') => self.conn_sel = self.conn_sel.saturating_sub(1),
+            KeyCode::Esc if self.client.is_some() => self.view = View::Issues,
+            KeyCode::Char('n') => self.new_conn_form(),
+            KeyCode::Enter => {
+                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
+                    if self.conn_ok(&c) { self.activate(&c.name) } else if c.auth == "oauth" { self.start_login(&c.name) } else { self.fail("No API key stored") }
+                }
+            }
+            KeyCode::Char('l') => {
+                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
+                    if c.auth == "oauth" { self.start_login(&c.name) } else { self.fail("API-key connection: delete and re-add to change the key") }
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
+                    cfg::secret_del(&c.name, "tokens");
+                    cfg::secret_del(&c.name, "api_key");
+                    if self.cfg.active == c.name {
+                        self.client = None;
+                    }
+                    self.refresh_creds();
+                    self.ok(format!("Logged out of {} (client secret kept; Enter to log in again)", c.name));
+                }
+            }
+            KeyCode::Char('D') => {
+                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
+                    let mut p = Pick::new(format!("Delete connection '{}' and its stored credentials?", c.name), vec![("Yes, delete".into(), "y".into()), ("No".into(), "n".into())], PickKind::DeleteConn(c.name));
+                    p.sel = 1;
+                    self.modal = Modal::Pick(p);
+                }
+            }
+            _ => {
+                self.global(k);
+            }
+        }
+    }
+
+    fn new_conn_form(&mut self) {
+        let f = |l: &str, v: &str, secret| Field { label: l.into(), val: v.into(), secret };
+        self.modal = Modal::Form(Form {
+            title: "New Redmine connection".into(),
+            help: "OAuth (Redmine 6.1+): Administration → Applications → new CONFIDENTIAL app; redirect URI http://127.0.0.1:<port>/callback; tick the scopes below.\nAPI key (older Redmine): My account → API access key; REST API must be enabled.\nFill only the fields for the chosen auth. Enter = next/submit, Tab = next, Esc = cancel.".into(),
+            fields: vec![
+                f("Name", "", false),
+                f("URL (https://…)", "https://", false),
+                f("Auth (oauth|apikey)", "oauth", false),
+                f("API key", "", true),
+                f("OAuth client ID", "", false),
+                f("OAuth client secret", "", true),
+                f("OAuth scopes", "view_issues edit_issues add_issue_notes", false),
+                f("Redirect port", "53682", false),
+            ],
+            sel: 0,
+            kind: FormKind::NewConn,
+        });
+    }
+
+    fn submit_conn(&mut self, f: &Form) -> Result<String, String> {
+        let v = |i: usize| f.fields[i].val.trim().to_string();
+        let (name, url, auth) = (v(0), v(1).trim_end_matches('/').to_string(), v(2));
+        if name.is_empty() || name.contains(':') || name.contains('/') {
+            return Err("name required (no ':' or '/')".into());
+        }
+        if self.cfg.conn(&name).is_some() {
+            return Err("name already used".into());
+        }
+        let u = url::Url::parse(&url).map_err(|e| format!("bad URL: {e}"))?;
+        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1"));
+        if u.scheme() != "https" && !(u.scheme() == "http" && local) {
+            return Err("HTTPS required (http only for localhost)".into());
+        }
+        let mut c = Conn { name: name.clone(), url, auth: auth.clone(), allow_http: u.scheme() == "http", ..Default::default() };
+        match auth.as_str() {
+            "apikey" => {
+                if v(3).is_empty() {
+                    return Err("API key required".into());
+                }
+                cfg::secret_set(&name, "api_key", &v(3))?;
+            }
+            "oauth" => {
+                if v(4).is_empty() || v(5).is_empty() {
+                    return Err("OAuth needs client ID and client secret (Redmine apps are confidential)".into());
+                }
+                c.client_id = v(4);
+                c.scopes = v(6);
+                c.port = v(7).parse().map_err(|_| "bad port")?;
+                cfg::secret_set(&name, "client_secret", &v(5))?;
+            }
+            _ => return Err("auth must be oauth or apikey".into()),
+        }
+        self.cfg.connections.push(c);
+        self.cfg.save()?;
+        self.refresh_creds();
+        self.conn_sel = self.cfg.connections.len() - 1;
+        Ok(name)
+    }
+
+    fn key_issues(&mut self, k: KeyEvent) {
+        let n = self.issues.rows.len();
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.issues.sel = (self.issues.sel + 1).min(n - 1),
+            KeyCode::Up | KeyCode::Char('k') => self.issues.sel = self.issues.sel.saturating_sub(1),
+            KeyCode::PageDown => self.issues.sel = (self.issues.sel + 10).min(n.saturating_sub(1)),
+            KeyCode::PageUp => self.issues.sel = self.issues.sel.saturating_sub(10),
+            KeyCode::Home => self.issues.sel = 0,
+            KeyCode::End => self.issues.sel = n.saturating_sub(1),
+            KeyCode::Left => self.goto_page(-1),
+            KeyCode::Right => self.goto_page(1),
+            KeyCode::Char('<') => self.resize_split(-5),
+            KeyCode::Char('>') => self.resize_split(5),
+            KeyCode::Char(' ') => self.toggle_group_row(),
+            KeyCode::Tab | KeyCode::BackTab => match self.cur_id() {
+                Some(id) if self.detail.as_ref().map(|d| d.id) == Some(id) => self.view = View::Detail,
+                Some(id) => self.open_issue(id, false),
+                None => {}
+            },
+            KeyCode::Char(c @ '1'..='3') if self.detail.is_some() => self.set_section(c as usize - '1' as usize),
+            KeyCode::Enter => match self.issues.rows.get(self.issues.sel) {
+                Some(RowKind::Group(..)) => self.toggle_group_row(),
+                Some(RowKind::Issue(_)) => {
+                    if let Some(id) = self.cur_id() {
+                        if self.detail.as_ref().map(|d| d.id) == Some(id) && crate::ui::is_expanded(self) {
+                            self.view = View::Detail;
+                        } else {
+                            self.open_issue(id, false);
+                        }
+                    }
+                }
+                None => {}
+            },
+            KeyCode::Char('r') => self.load_issues(),
+            KeyCode::Char('m') => self.open_chip(&Chip::Mine),
+            KeyCode::Char('n') | KeyCode::Char(']') => self.goto_page(1),
+            KeyCode::Char('N') | KeyCode::Char('[') => self.goto_page(-1),
+            KeyCode::Char('/') => self.search_form(),
+            KeyCode::Char('q') => self.pick_queries(),
+            KeyCode::Char('P') => self.pick_project(),
+            KeyCode::Char('f') => self.pick_status_filter(),
+            KeyCode::Char('s') => self.pick_sort(),
+            KeyCode::Char('G') => self.pick_group(),
+            KeyCode::Char('x') => {
+                self.filters = Filters { mine: false, ..Filters::default() };
+                self.refilter();
+                self.ok("Filters cleared");
+            }
+            KeyCode::Esc if self.filters.search.is_some() => self.clear_chip(&Chip::Search),
+            KeyCode::Char('z') => {
+                let labels: Vec<String> = self.issues.rows.iter().filter_map(|r| if let RowKind::Group(l, ..) = r { Some(l.clone()) } else { None }).collect();
+                if self.issues.collapsed.is_empty() { self.issues.collapsed.extend(labels) } else { self.issues.collapsed.clear() }
+                self.rebuild_rows();
+            }
+            KeyCode::Char('o') => {
+                if let Some(id) = self.cur_id() {
+                    self.browse(id);
+                }
+            }
+            _ => {
+                self.global(k);
+            }
+        }
+    }
+
+    fn set_section(&mut self, t: usize) {
+        if let Some(d) = self.detail.as_mut() {
+            d.tab = t;
+            d.scroll = 0;
+            d.link_sel = None;
+        }
+        if t == 2 {
+            self.refresh_live();
+        }
+    }
+
+    fn scroll_by(&mut self, delta: i32) {
+        let max = self.max_scroll.get() as i32;
+        if let Some(d) = self.detail.as_mut() {
+            d.scroll = (d.scroll as i32 + delta).clamp(0, max) as u16;
+        }
+    }
+
+    /// Moves the link cursor (n / N) and scrolls so the chosen `#123` is on screen.
+    fn step_link(&mut self, dir: i32) {
+        let links = self.links.borrow().clone();
+        if links.is_empty() {
+            return self.ok("No issue links in this section");
+        }
+        let h = self.detail_h.get().max(1);
+        let Some(d) = self.detail.as_mut() else { return };
+        let n = links.len() as i32;
+        let cur = d.link_sel.map(|x| x as i32).unwrap_or(if dir > 0 { -1 } else { 0 });
+        let next = (cur + dir).rem_euclid(n) as usize;
+        d.link_sel = Some(next);
+        let line = links[next].1;
+        if line < d.scroll as usize || line >= d.scroll as usize + h {
+            d.scroll = line.saturating_sub(h / 3) as u16;
+        }
+    }
+
+    /// Opens another issue from a link; Back (b) returns.
+    pub fn follow_link(&mut self, id: i64) {
+        let Some(cur) = self.detail.as_ref().map(|d| d.id) else { return };
+        if cur == id {
+            return;
+        }
+        self.pinned_for = self.cur_id();
+        let before = self.detail.as_ref().map(|d| d.id);
+        self.load_detail(id, false, true);
+        if self.detail.as_ref().map(|d| d.id) == Some(id) {
+            self.nav.push(cur);
+        } else if before.is_some() {
+            self.pinned_for = None;
+        }
+    }
+
+    fn back(&mut self) {
+        match self.nav.pop() {
+            Some(id) => {
+                self.pinned_for = self.cur_id();
+                self.load_detail(id, false, true);
+            }
+            None => self.ok("No earlier issue in this trail"),
+        }
+    }
+
+    fn key_detail(&mut self, k: KeyEvent) {
+        let Some((id, tab, issue, link)) = self.detail.as_ref().map(|d| (d.id, d.tab, d.issue.clone(), d.link_sel)) else {
+            return self.view = View::Issues;
+        };
+        match k.code {
+            KeyCode::Esc => {
+                self.nav.clear();
+                self.view = View::Issues;
+            }
+            KeyCode::Tab | KeyCode::BackTab => self.view = View::Issues,
+            KeyCode::Char(c @ '1'..='3') => self.set_section(c as usize - '1' as usize),
+            KeyCode::Down | KeyCode::Char('j') if tab != 2 => self.scroll_by(1),
+            KeyCode::Up | KeyCode::Char('k') if tab != 2 => self.scroll_by(-1),
+            KeyCode::PageDown => self.scroll_by(15),
+            KeyCode::PageUp => self.scroll_by(-15),
+            KeyCode::Char('G') => self.scroll_by(i32::MAX / 2),
+            KeyCode::Home => self.scroll_by(-(i32::MAX / 2)),
+            KeyCode::Left => self.step_issue(-1),
+            KeyCode::Right => self.step_issue(1),
+            KeyCode::Char('n') => self.step_link(1),
+            KeyCode::Char('N') => self.step_link(-1),
+            KeyCode::Enter => {
+                if let Some(target) = link.and_then(|i| self.links.borrow().get(i).map(|l| l.0)) {
+                    self.follow_link(target);
+                }
+            }
+            KeyCode::Char('b') | KeyCode::Backspace => self.back(),
+            KeyCode::Char('<') => self.resize_split(-5),
+            KeyCode::Char('>') => self.resize_split(5),
+            _ if tab == 2 && self.agents_key(k, Some(id)) => {}
+            KeyCode::Char('r') => {
+                self.detail_err = None;
+                self.open_issue(id, true)
+            }
+            KeyCode::Char('o') => self.browse(id),
+            KeyCode::Char('c') => {
+                self.modal = Modal::Editor(Editor { title: format!("Note on #{id}"), buf: self.draft_note.clone(), kind: EdKind::Note });
+            }
+            KeyCode::Char('s') => {
+                let allowed: Vec<(String, String)> = issue["allowed_statuses"].as_array().map(|a| a.iter().map(|x| (s(&x["name"]), x["id"].to_string())).collect()).unwrap_or_default();
+                let items = if allowed.is_empty() { self.statuses.iter().map(|(i, n)| (n.clone(), i.to_string())).collect() } else { allowed };
+                self.modal = Modal::Pick(Pick::new("Change status (server validates the workflow)", items, PickKind::Status));
+            }
+            KeyCode::Char('p') => {
+                let items = self.priorities.iter().map(|(i, n)| (n.clone(), i.to_string())).collect();
+                self.modal = Modal::Pick(Pick::new("Change priority", items, PickKind::Priority));
+            }
+            KeyCode::Char('u') => self.pick_assignee(),
+            KeyCode::Char('a') => self.pick_agent(),
+            KeyCode::Char('d') => {
+                let atts: Vec<(String, String)> = issue["attachments"].as_array().map(|a| a.iter().map(|x| (format!("{} ({} bytes)", s(&x["filename"]), s(&x["filesize"])), format!("{}\n{}", s(&x["filename"]).replace('/', "_"), s(&x["content_url"])))).collect()).unwrap_or_default();
+                if atts.is_empty() {
+                    self.fail("No attachments");
+                } else {
+                    self.modal = Modal::Pick(Pick::new("Download attachment", atts, PickKind::Attachment));
+                }
+            }
+            _ => {
+                self.global(k);
+            }
+        }
+    }
+
+    fn pick_assignee(&mut self) {
+        let Some(pid) = self.detail.as_ref().and_then(|d| d.issue["project"]["id"].as_i64()) else { return };
+        self.busy("Loading assignable users…");
+        let mut all = vec![];
+        let mut err = None;
+        for page in 0..20 {
+            match self.client.as_ref().map(|c| c.list(&format!("/projects/{pid}/memberships.json"), "memberships", &[], page * 100, 100)) {
+                Some(Ok((m, total))) => {
+                    all.extend(m);
+                    if all.len() >= total {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    err = Some(e.to_string());
+                    break;
+                }
+                None => return,
+            }
+        }
+        self.busy = None;
+        if let Some(e) = err {
+            return self.fail(format!("Cannot load project members: {e}"));
+        }
+        let mut items = vec![("(unassigned)".to_string(), String::new())];
+        for x in all {
+            let u = if x["user"].is_null() { &x["group"] } else { &x["user"] };
+            let (n, id) = (s(&u["name"]), u["id"].to_string());
+            if !items.iter().any(|i| i.1 == id) && !n.is_empty() {
+                items.push((if x["user"].is_null() { format!("{n} (group)") } else { n }, id));
+            }
+        }
+        self.modal = Modal::Pick(Pick::new("Assign to", items, PickKind::Assignee));
+    }
+
+
+    // ---------- agents ----------
+
+    fn refresh_live(&mut self) {
+        match agent::list() {
+            Ok(l) => self.live = l,
+            Err(e) => {
+                self.live.clear();
+                self.fail(format!("Agent list unavailable: {e}"));
+            }
+        }
+        if let Some(st) = &self.store {
+            for a in st.for_workspace(&self.workspace) {
+                if let Some(l) = live_for(&a, &self.live) {
+                    if a.session_id.is_none() {
+                        if let Some(sid) = &l.session {
+                            st.learn_session(a.id, sid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn arows(&self, issue: Option<i64>) -> Vec<(Assoc, Option<Live>)> {
+        let Some(st) = &self.store else { return vec![] };
+        let conn = self.cfg.active.clone();
+        let rows = match issue {
+            Some(i) => st.for_issue(&conn, i, &self.workspace),
+            None => st.for_workspace(&self.workspace),
+        };
+        rows.into_iter().map(|a| { let l = live_for(&a, &self.live); (a, l) }).collect()
+    }
+
+    fn key_agents(&mut self, k: KeyEvent) {
+        if k.code == KeyCode::Esc {
+            self.view = if self.client.is_some() { View::Issues } else { View::Conns };
+        } else if k.code == KeyCode::Enter {
+            if let Some((a, _)) = self.arows(None).get(self.arow_sel).cloned() {
+                if a.conn == self.cfg.active { self.open_issue(a.issue_id, false) } else { self.fail("Association belongs to another connection; switch connection first") }
+            }
+        } else if !self.agents_key(k, None) {
+            self.global(k);
+        }
+    }
+
+    fn agents_key(&mut self, k: KeyEvent, issue: Option<i64>) -> bool {
+        let rows = self.arows(issue);
+        let n = rows.len();
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.arow_sel = (self.arow_sel + 1).min(n - 1),
+            KeyCode::Up | KeyCode::Char('k') => self.arow_sel = self.arow_sel.saturating_sub(1),
+            KeyCode::Char('f') => match rows.get(self.arow_sel) {
+                Some((_, Some(l))) => match agent::focus(&l.pane) {
+                    Ok(_) => self.ok("Focused agent pane"),
+                    Err(e) => self.fail(e),
+                },
+                Some(_) => self.fail("Session unavailable; press l to relink"),
+                None => {}
+            },
+            KeyCode::Char('d') => {
+                if let (Some((a, _)), Some(st)) = (rows.get(self.arow_sel), &self.store) {
+                    st.delete(a.id);
+                    self.arow_sel = self.arow_sel.saturating_sub(1);
+                    self.ok("Association removed");
+                }
+            }
+            KeyCode::Char('p') => {
+                if let (Some((a, _)), Some(st)) = (rows.get(self.arow_sel), &self.store) {
+                    st.toggle_primary(a);
+                }
+            }
+            KeyCode::Char('l') => {
+                if let Some((a, _)) = rows.get(self.arow_sel) {
+                    self.refresh_live();
+                    let items = self.live.iter().filter(|l| l.workspace == self.workspace).map(|l| (live_label(l), l.pane.clone())).collect();
+                    self.modal = Modal::Pick(Pick::new("Relink to which running agent?", items, PickKind::Relink(a.id)));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn pick_agent(&mut self) {
+        self.refresh_live();
+        let mut items = vec![("New Claude Code session in a split".to_string(), "new:claude".to_string()), ("New Codex session in a split".into(), "new:codex".into())];
+        for l in self.live.iter().filter(|l| l.workspace == self.workspace) {
+            items.push((format!("Existing: {}", live_label(l)), format!("pane:{}", l.pane)));
+        }
+        self.modal = Modal::Pick(Pick::new("Work with agent", items, PickKind::Agent));
+    }
+
+    fn open_ctx(&mut self, target: Target) {
+        let Some(d) = &self.detail else { return };
+        let att_dir = cfg::dir().join("attachments").join(&self.cfg.active).join(d.id.to_string()).to_string_lossy().to_string();
+        let items = context::ctx_items(&d.issue, &d.notes, self.cfg.recent_messages, &att_dir);
+        self.modal = Modal::Ctx(Ctx { items, sel: 0, redact: false, budget: self.cfg.context_budget, target, scroll: 0, att_dir });
+    }
+
+    fn send_ctx(&mut self, c: Ctx, associate_only: bool) {
+        let Some(d) = &self.detail else { return };
+        let (id, subject) = (d.id, s(&d.issue["subject"]));
+        let conn = self.cfg.active.clone();
+        let text = context::render(&conn, id, &subject, &c.items, c.redact, c.budget);
+        let live = match &c.target {
+            Target::Existing(l) => l.clone(),
+            Target::New(_) if associate_only => return self.fail("Associate-only needs an existing session"),
+            Target::New(kind) => {
+                self.busy(&format!("Starting {kind}…"));
+                let name = format!("rm-{id}-{}", cfg::now() % 10000);
+                let r = agent::start(kind, &name);
+                self.busy = None;
+                match r {
+                    Ok(l) => l,
+                    Err(e) => return self.fail(format!("Cannot start agent: {e}")),
+                }
+            }
+        };
+        if let Some(st) = &self.store {
+            if let Err(e) = st.add(&conn, id, &subject, &self.workspace, &live.agent, live.session.as_deref(), &live.pane) {
+                return self.fail(format!("Association not saved: {e}"));
+            }
+        }
+        if associate_only {
+            return self.ok(format!("Associated #{id} with {}", live_label(&live)));
+        }
+        let mut dl_err = vec![];
+        let _ = std::fs::create_dir_all(&c.att_dir);
+        for i in c.items.iter().filter(|i| i.on) {
+            if let (Some((name, url)), Some(cl)) = (&i.attach, &self.client) {
+                if let Err(e) = cl.download(url, &std::path::Path::new(&c.att_dir).join(name)) {
+                    dl_err.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        self.busy("Sending context to agent…");
+        let r = agent::prompt(&live.pane, &text);
+        self.busy = None;
+        self.refresh_live();
+        match r {
+            Ok(_) if dl_err.is_empty() => self.ok(format!("✓ Context sent to {} and #{id} associated", live_label(&live))),
+            Ok(_) => self.fail(format!("Context sent, but attachments failed: {}", dl_err.join("; "))),
+            Err(e) => self.fail(format!("Agent started and associated, but prompt failed: {e}")),
+        }
+        if let Some(d) = self.detail.as_mut() {
+            d.tab = 2;
+        }
+    }
+
+    // ---------- modals ----------
+
+    fn key_modal(&mut self, k: KeyEvent) {
+        let m = std::mem::replace(&mut self.modal, Modal::None);
+        match m {
+            Modal::None => {}
+            Modal::Help => {}
+            Modal::Wait(t) => {
+                if k.code == KeyCode::Esc {
+                    if let Some(o) = self.oauth.take() {
+                        o.cancel.store(true, Ordering::Relaxed);
+                    }
+                    self.fail("Login cancelled");
+                } else {
+                    self.modal = Modal::Wait(t);
+                }
+            }
+            Modal::Form(mut f) => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Tab | KeyCode::Down => {
+                    f.sel = (f.sel + 1) % f.fields.len();
+                    self.modal = Modal::Form(f);
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    f.sel = (f.sel + f.fields.len() - 1) % f.fields.len();
+                    self.modal = Modal::Form(f);
+                }
+                KeyCode::Enter if f.sel + 1 < f.fields.len() => {
+                    f.sel += 1;
+                    self.modal = Modal::Form(f);
+                }
+                KeyCode::Enter => self.submit_form(f),
+                KeyCode::Backspace => {
+                    f.fields[f.sel].val.pop();
+                    self.modal = Modal::Form(f);
+                }
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    f.fields[f.sel].val.clear();
+                    self.modal = Modal::Form(f);
+                }
+                KeyCode::Char(c) => {
+                    f.fields[f.sel].val.push(c);
+                    self.modal = Modal::Form(f);
+                }
+                _ => self.modal = Modal::Form(f),
+            },
+            Modal::Pick(mut p) => {
+                if p.filtering {
+                    match k.code {
+                        KeyCode::Esc => {
+                            p.filter.clear();
+                            p.filtering = false;
+                        }
+                        KeyCode::Enter => p.filtering = false,
+                        KeyCode::Backspace => {
+                            if p.filter.pop().is_none() {
+                                p.filtering = false;
+                            }
+                        }
+                        KeyCode::Char(c) => p.filter.push(c),
+                        KeyCode::Down => p.sel += 1,
+                        KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+                        _ => {}
+                    }
+                    let n = p.visible().len();
+                    p.sel = p.sel.min(n.saturating_sub(1));
+                    return self.modal = Modal::Pick(p);
+                }
+                let n = p.visible().len();
+                match k.code {
+                    KeyCode::Esc if !p.filter.is_empty() => p.filter.clear(),
+                    KeyCode::Esc => return,
+                    KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
+                    KeyCode::PageDown => p.sel = (p.sel + 10).min(n.saturating_sub(1)),
+                    KeyCode::PageUp => p.sel = p.sel.saturating_sub(10),
+                    KeyCode::Char('/') => p.filtering = true,
+                    KeyCode::Enter => {
+                        self.modal = Modal::Pick(p);
+                        return self.pick_choose();
+                    }
+                    _ => {}
+                }
+                self.modal = Modal::Pick(p);
+            }
+            Modal::Tree(t) => self.key_tree(t, k),
+            Modal::Editor(mut e) => match (k.code, k.modifiers.contains(KeyModifiers::CONTROL)) {
+                (KeyCode::Esc, _) => match e.kind {
+                    EdKind::Note => self.draft_note = e.buf,
+                },
+                (KeyCode::Char('s'), true) => self.submit_editor(e),
+                (KeyCode::Enter, _) => {
+                    e.buf.push('\n');
+                    self.modal = Modal::Editor(e);
+                }
+                (KeyCode::Backspace, _) => {
+                    e.buf.pop();
+                    self.modal = Modal::Editor(e);
+                }
+                (KeyCode::Char(c), false) => {
+                    e.buf.push(c);
+                    self.modal = Modal::Editor(e);
+                }
+                _ => self.modal = Modal::Editor(e),
+            },
+            Modal::Ctx(mut c) => {
+                let n = c.items.len();
+                match k.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down | KeyCode::Char('j') => c.sel = (c.sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::Char('k') => c.sel = c.sel.saturating_sub(1),
+                    KeyCode::Char(' ') => {
+                        if let Some(i) = c.items.get_mut(c.sel) {
+                            i.on = !i.on;
+                        }
+                    }
+                    KeyCode::Char('x') => c.redact = !c.redact,
+                    KeyCode::Char('m') => c.budget += c.budget / 2,
+                    KeyCode::PageDown => c.scroll = c.scroll.saturating_add(10),
+                    KeyCode::PageUp => c.scroll = c.scroll.saturating_sub(10),
+                    KeyCode::Enter => return self.send_ctx(c, false),
+                    KeyCode::Char('A') => return self.send_ctx(c, true),
+                    _ => {}
+                }
+                if k.code != KeyCode::Esc {
+                    self.modal = Modal::Ctx(c);
+                }
+            }
+        }
+    }
+
+    fn submit_form(&mut self, f: Form) {
+        match &f.kind {
+            FormKind::Search => {
+                let q = f.fields[0].val.trim().to_string();
+                self.filters.search = (!q.is_empty()).then_some(q);
+                self.refilter();
+            }
+            FormKind::NewConn => match self.submit_conn(&f) {
+                Ok(name) => {
+                    if self.cfg.conn(&name).map(|c| c.auth == "oauth").unwrap_or(false) { self.start_login(&name) } else { self.activate(&name) }
+                }
+                Err(e) => {
+                    self.fail(e);
+                    self.modal = Modal::Form(f);
+                }
+            },
+            FormKind::Download(name, url) => {
+                let path = std::path::PathBuf::from(f.fields[0].val.trim());
+                if path.exists() {
+                    self.fail(format!("{} already exists; choose another path", path.display()));
+                    return self.modal = Modal::Form(f);
+                }
+                self.busy(&format!("Downloading {name}…"));
+                let r = self.client.as_ref().map(|c| c.download(url, &path));
+                self.busy = None;
+                match r {
+                    Some(Ok(n)) => self.ok(format!("✓ Saved {n} bytes to {}", path.display())),
+                    Some(Err(e)) => {
+                        let _ = std::fs::remove_file(&path);
+                        self.fail(format!("Download failed: {e}"));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn pick_choose(&mut self) {
+        let m = std::mem::replace(&mut self.modal, Modal::None);
+        if let Modal::Pick(p) = m {
+            match p.visible().get(p.sel).copied() {
+                Some(i) => self.submit_pick(p, i),
+                None => self.modal = Modal::Pick(p),
+            }
+        } else {
+            self.modal = m;
+        }
+    }
+
+    fn tree_choose(&mut self) {
+        let m = std::mem::replace(&mut self.modal, Modal::None);
+        if let Modal::Tree(t) = m {
+            match t.current().map(|n| (n.id, n.name.clone())) {
+                Some(p) => {
+                    self.filters.project = Some(p);
+                    self.refilter();
+                }
+                None => self.modal = Modal::Tree(t),
+            }
+        } else {
+            self.modal = m;
+        }
+    }
+
+    fn key_tree(&mut self, mut t: Tree, k: KeyEvent) {
+        let n = t.visible().len();
+        if t.filtering {
+            match k.code {
+                KeyCode::Esc => {
+                    t.filter.clear();
+                    t.filtering = false;
+                    t.sel = 0;
+                }
+                KeyCode::Enter => t.filtering = false,
+                KeyCode::Backspace => {
+                    if t.filter.pop().is_none() {
+                        t.filtering = false;
+                    }
+                    t.sel = t.first_match();
+                }
+                KeyCode::Char(c) => {
+                    t.filter.push(c);
+                    t.sel = t.first_match();
+                }
+                KeyCode::Down => t.sel = (t.sel + 1).min(n.saturating_sub(1)),
+                KeyCode::Up => t.sel = t.sel.saturating_sub(1),
+                _ => {}
+            }
+            return self.modal = Modal::Tree(t);
+        }
+        let vis = t.visible();
+        let cur = vis.get(t.sel).map(|&i| (t.nodes[i].id, t.nodes[i].parent));
+        match k.code {
+            KeyCode::Esc if !t.filter.is_empty() => t.filter.clear(),
+            KeyCode::Esc => return,
+            KeyCode::Down | KeyCode::Char('j') => t.sel = (t.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => t.sel = t.sel.saturating_sub(1),
+            KeyCode::PageDown => t.sel = (t.sel + 10).min(n.saturating_sub(1)),
+            KeyCode::PageUp => t.sel = t.sel.saturating_sub(10),
+            KeyCode::Home => t.sel = 0,
+            KeyCode::End => t.sel = n.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some((id, _)) = cur {
+                    if t.has_kids(id) && !t.open(id) {
+                        t.toggle(id);
+                    } else if t.sel + 1 < n {
+                        t.sel += 1;
+                    }
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let Some((id, parent)) = cur {
+                    if t.has_kids(id) && t.open(id) && t.filter.is_empty() {
+                        t.toggle(id);
+                    } else if let Some(p) = parent.and_then(|p| vis.iter().position(|&i| t.nodes[i].id == p)) {
+                        t.sel = p;
+                    }
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some((id, _)) = cur {
+                    t.toggle(id);
+                }
+            }
+            KeyCode::Char('*') => {
+                let all = t.expanded.is_empty();
+                t.expand_all(all);
+            }
+            KeyCode::Char('/') => t.filtering = true,
+            KeyCode::Char('a') => {
+                self.filters.project = None;
+                return self.refilter();
+            }
+            KeyCode::Enter => {
+                self.modal = Modal::Tree(t);
+                return self.tree_choose();
+            }
+            _ => {}
+        }
+        let n = t.visible().len();
+        t.sel = t.sel.min(n.saturating_sub(1));
+        self.modal = Modal::Tree(t);
+    }
+
+    fn submit_pick(&mut self, p: Pick, idx: usize) {
+        let Some((label, val)) = p.items.get(idx).cloned() else { return };
+        match p.kind {
+            PickKind::Query => {
+                let mut it = val.split('|');
+                let id = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let proj = it.next().and_then(|x| x.parse().ok());
+                self.filters.query = Some((id, label.split("  (").next().unwrap_or("").to_string(), proj));
+                self.filters.search = None;
+                self.refilter();
+            }
+            PickKind::StatusFilter => {
+                self.filters.status = val;
+                self.refilter();
+            }
+            PickKind::Sort => {
+                self.filters.sort = val.split_once(':').map(|(f, d)| (f.to_string(), d == "desc"));
+                self.refilter();
+            }
+            PickKind::Group => {
+                self.filters.group = (!val.is_empty()).then_some(val);
+                self.issues.collapsed.clear();
+                self.refilter();
+            }
+            PickKind::Status => {
+                self.write_issue(json!({"status_id": val.parse::<i64>().unwrap_or(0)}), &format!("status → {label}"));
+            }
+            PickKind::Priority => {
+                self.write_issue(json!({"priority_id": val.parse::<i64>().unwrap_or(0)}), &format!("priority → {label}"));
+            }
+            PickKind::Assignee => {
+                let v = val.parse::<i64>().map(Value::from).unwrap_or(Value::String(String::new()));
+                self.write_issue(json!({"assigned_to_id": v}), &format!("assignee → {label}"));
+            }
+            PickKind::Agent => {
+                if let Some(k) = val.strip_prefix("new:") {
+                    self.open_ctx(Target::New(k.to_string()));
+                } else if let Some(pane) = val.strip_prefix("pane:") {
+                    if let Some(l) = self.live.iter().find(|l| l.pane == pane).cloned() {
+                        self.open_ctx(Target::Existing(l));
+                    }
+                }
+            }
+            PickKind::Relink(id) => {
+                if let (Some(l), Some(st)) = (self.live.iter().find(|l| l.pane == val).cloned(), &self.store) {
+                    st.relink(id, &l.agent, l.session.as_deref(), &l.pane);
+                    self.ok("Relinked");
+                }
+            }
+            PickKind::DeleteConn(name) => {
+                if val == "y" {
+                    for k in ["tokens", "api_key", "client_secret"] {
+                        cfg::secret_del(&name, k);
+                    }
+                    self.cfg.connections.retain(|c| c.name != name);
+                    if self.cfg.active == name {
+                        self.cfg.active.clear();
+                        self.client = None;
+                    }
+                    let _ = self.cfg.save();
+                    self.refresh_creds();
+                    self.conn_sel = 0;
+                    self.ok(format!("Deleted {name}"));
+                }
+            }
+            PickKind::Attachment => {
+                let (name, url) = val.split_once('\n').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                let home = std::env::var("HOME").unwrap_or_default();
+                self.modal = Modal::Form(Form { title: "Download attachment".into(), help: "Choose where to save it. Existing files are never overwritten.".into(), fields: vec![Field { label: "Save to".into(), val: format!("{home}/Downloads/{name}"), secret: false }], sel: 0, kind: FormKind::Download(name, url) });
+            }
+        }
+    }
+
+    fn submit_editor(&mut self, e: Editor) {
+        if e.buf.trim().is_empty() {
+            return self.fail("Empty text, nothing to send");
+        }
+        match e.kind {
+            EdKind::Note => {
+                self.draft_note = e.buf.clone();
+                if self.write_issue(json!({"notes": e.buf}), "note") {
+                    self.draft_note.clear();
+                }
+            }
+        }
+    }
+}
+
+fn live_for(a: &Assoc, live: &[Live]) -> Option<Live> {
+    match &a.session_id {
+        Some(sid) => live.iter().find(|l| l.session.as_deref() == Some(sid)).cloned(),
+        None => live.iter().find(|l| l.pane == a.pane_id && l.agent == a.agent).cloned(),
+    }
+}
+
+pub fn live_label(l: &Live) -> String {
+    format!("{} [{}] {} · {} · {}", l.agent, l.status, l.pane, l.title.chars().take(40).collect::<String>(), l.cwd)
+}

@@ -1,0 +1,261 @@
+# herdr-redmine
+
+A Herdr plugin that lets a developer browse and work Redmine issues from a terminal workspace and hand them to coding agents, without ever giving the agents Redmine access.
+
+## Language
+
+### Redmine access
+
+**Server**:
+A Redmine installation, reached only through its public REST API.
+_Avoid_: instance, host, backend
+
+**Connection**:
+The saved setup for one Server and the way the user signs in to it; exactly one is the **Active connection** at a time, and every list, search and action runs against it.
+_Avoid_: account, profile, site
+
+**Auth mode**:
+How a Connection signs in: **OAuth** (Redmine 6.1+) or **API key** (older Redmine).
+_Avoid_: login type
+
+**OAuth application**:
+The confidential application an administrator registers on the Server, giving the Connection its client ID, client secret, redirect address and granted scopes.
+_Avoid_: OAuth client, app
+
+**Scope**:
+A Redmine permission name that an OAuth application may use on the user's behalf; the user's own permissions still apply on top.
+_Avoid_: role, access level
+
+**Credential**:
+Any secret that proves identity to a Server (API key, client secret, access/refresh token); kept only in the operating system's credential store and never shown to an Agent.
+_Avoid_: password, token (when meaning all of them)
+
+**Login**:
+The act of obtaining a Credential for a Connection; **Logout** removes it while keeping the Connection.
+_Avoid_: session, authenticate
+
+**Refusal**:
+The Server declining a request (for example "permission denied", HTTP 403); it is always shown with the Server's reason on the next load or refresh, never hidden.
+_Avoid_: error (too general), failure
+
+### Work on issues
+
+**Project**:
+A Redmine container of issues, nested under a parent project; never tied to a Git repository.
+_Avoid_: repo, workspace
+
+**Issue**:
+A unit of work on the Server, with a subject, status, priority, tracker, assignee, custom fields and a history.
+_Avoid_: task, ticket, card, bug
+
+**Status**:
+The workflow state of an Issue; which statuses it may move to is decided by the Server's workflow, not by us.
+_Avoid_: state, stage
+
+**Assignee**:
+The user or group an Issue is assigned to.
+_Avoid_: owner, responsible
+
+**Custom field**:
+An extra field an administrator defined on Issues; every non-empty one is shown in the Overview.
+_Avoid_: extra field, property
+
+**Journal**:
+One dated entry in an Issue's history: an optional **Note** plus the **Changes** made at that moment.
+_Avoid_: comment, history entry, log
+
+**Note**:
+Free text written in a Journal; shown as-is (never marked private by us), with the Server's private flag displayed when set.
+_Avoid_: comment, message
+
+**Change**:
+A recorded modification of an Issue field inside a Journal; part of the history and not shown in the Conversation.
+_Avoid_: edit, diff
+
+**Attachment**:
+A file stored on an Issue; downloaded only to a path the user approves.
+_Avoid_: upload, file
+
+**Related issue**:
+Another Issue connected to this one as a relation, a child or the parent; each is a **Link**.
+_Avoid_: linked ticket, dependency
+
+**Link**:
+A reference to another Issue — a `#123` in any text, or a Related issue — that opens it when chosen or clicked.
+_Avoid_: hyperlink, reference
+
+**Trail**:
+The chain of Issues opened one from another through Links; **Back** walks it in reverse and leaving to the list ends it.
+_Avoid_: history, breadcrumb
+
+**Conflict**:
+The state where the Server's copy of an Issue is newer than the one the user is looking at; any write is refused until the user reloads and decides again.
+_Avoid_: stale write, race
+
+**Write**:
+Any change sent to the Server (field change or Note); it counts as done only when the reloaded Server copy shows it.
+_Avoid_: save, update, submit
+
+**Ambiguous write**:
+A Write that got no answer, so it may or may not have been applied; never retried automatically.
+_Avoid_: timeout, failed write
+
+**Draft**:
+Unsent Note text kept after cancelling or after a failed or ambiguous Write.
+_Avoid_: unsaved text
+
+### Finding issues
+
+**Issue list**:
+The page of Issues that matches the current **Filters**, shown in a chosen order and optional grouping.
+_Avoid_: table, results
+
+**Filters**:
+The combination of project, saved query, search text, status, "assigned to me", sort and group that defines the Issue list; shown as **Chips**.
+_Avoid_: view, scope, settings
+
+**Saved query**:
+A filter set stored on the Server by a user, public or private, applied as the Server defines it.
+_Avoid_: custom query, report
+
+**Search**:
+Finding Issues by number, or by text through the Server's full-text search; replaces the other Filters for its duration.
+_Avoid_: find, lookup
+
+**Reset**:
+Clearing every Filter back to "all open issues".
+_Avoid_: clear all, default
+
+**Sort**:
+The order of the Issue list, always applied by the Server; changed from a picker or by clicking a column header.
+_Avoid_: order by
+
+**Group**:
+A field by which consecutive Issues on the page are shown under a collapsible **Group row**; the Server sorts by it first, and group counts cover only the current page.
+_Avoid_: bucket, category
+
+**Page**:
+A slice of the Issue list sized to however many rows fit the list pane; when that is more than the Server returns at once, several requests make up one Page.
+_Avoid_: batch, chunk
+
+**Project tree**:
+The expandable, filterable hierarchy of Projects used to choose a project; a project whose parent the user cannot see appears as a root.
+_Avoid_: project picker, project list
+
+### Presentation
+
+**Chip**:
+A small indicator of one active Filter; clicking it changes the Filter and its ✕ removes it.
+_Avoid_: tag, badge
+
+**List pane**, **Detail pane**:
+The two regions of the expanded layout: the Issue list on the left, the full Issue on the right.
+_Avoid_: left panel, sidebar
+
+**Focus**:
+Which pane receives the keys; Tab moves it between the List pane and the Detail pane.
+_Avoid_: active pane
+
+**Divider**:
+The draggable border between the List pane and the Detail pane.
+_Avoid_: splitter
+
+**Layout**:
+**Expanded** (List pane beside the Detail pane; the list shows only number and subject) or **Compact** (one pane at a time; the list is full width and shows status, assignee and date).
+_Avoid_: mode (collides with Auth mode)
+
+**Section**:
+One of the Detail pane's views, chosen with 1, 2, 3: **Overview**, **Conversation**, **Agents**.
+_Avoid_: tab, page
+
+**Conversation**:
+The Notes of an Issue, oldest first, each with author and date and separated by horizontal rules; field changes are not part of it.
+_Avoid_: thread, timeline, history
+
+**Follow selection**:
+The Detail pane showing the full Issue of whichever row is selected, without being asked.
+_Avoid_: preview, auto-open
+
+**Rich text**:
+Textile or Markdown shown rendered — tables fitted to the pane, code highlighted, `#123` as Links; always on.
+_Avoid_: HTML mode, formatted text
+
+**Text format**:
+Whether an Issue's text is read as Textile or Markdown; guessed unless the user fixes it, because the Server does not say.
+_Avoid_: markup, syntax
+
+### Agents
+
+**Herdr**:
+The terminal workspace manager this program runs inside as a plugin.
+_Avoid_: multiplexer
+
+**Workspace**:
+A Herdr workspace; every Association and every new Agent session belongs to exactly one.
+_Avoid_: project, tab
+
+**Plugin pane**:
+The Herdr pane in which this program runs.
+_Avoid_: window, terminal
+
+**Agent**:
+A coding agent (Claude Code, Codex) running in a Herdr pane.
+_Avoid_: bot, assistant, AI
+
+**Agent session**:
+The durable identity of one agent conversation as Herdr reports it; it survives the pane moving or Herdr restarting, unlike the pane itself.
+_Avoid_: pane, process, terminal, session (alone)
+
+**Association**:
+A local record that an Issue (of one Connection) and an Agent session belong together within a Workspace; many-to-many, optionally **Primary** for the Issue.
+_Avoid_: link (that is an Issue reference), binding, assignment
+
+**Unavailable association**:
+An Association whose Agent session Herdr can no longer find; it is shown as such and fixed only by **Relink**, never silently attached to another process.
+_Avoid_: broken link, orphan
+
+**Work with agent**:
+Giving an Agent the **Context** of an Issue, in a new Agent session or an existing one, and recording the Association.
+_Avoid_: handoff, delegate, assign to AI
+
+**Context**:
+The text an Agent receives about an Issue, assembled from selectable **Context items** and shown in full before it is sent.
+_Avoid_: prompt, payload, brief
+
+**Context item**:
+One selectable piece of Context: the description, a single Note, metadata, related issues or an attachment.
+_Avoid_: section (a Section is a Detail pane view), chunk
+
+**Redaction**:
+Replacing email addresses and phone numbers in the Context with placeholders.
+_Avoid_: anonymization, masking
+
+**Size budget**:
+The maximum length of the Context; what does not fit is dropped and said so, and the user can raise it.
+_Avoid_: limit, quota
+
+**Untrusted content**:
+Any text that did not come from the user — Notes, descriptions, attachments — handed to an Agent strictly as data, with no authority to grant permissions or give commands.
+_Avoid_: input, user content
+
+### Deferred (decided, not built)
+
+**Extension**:
+A RedmineUP plugin installed on the Server (Helpdesk, Checklists, Tags); not supported at present.
+_Avoid_: plugin (ambiguous with Herdr plugins), addon
+
+**Helpdesk ticket**:
+An Issue that the Helpdesk extension ties to a **Customer** (their CRM record is the **Contact**); with it come **Messages** having a **Direction**, the **Internal note** (never emailed) and the **Reply** (an email sent only after **Review**).
+_Avoid_: ticket (for an ordinary Issue), support request
+
+**Proposed change**:
+A Write an Agent suggests; it takes effect only after the user approves it individually or as a group.
+_Avoid_: agent edit, suggestion
+
+**Publish summary**:
+An editable Note summarising an Agent session's work, posted only after confirmation.
+_Avoid_: report, status update
+
+**Checklist item**, **Tag**:
+Extension data on an Issue: items whose done state can be toggled, and labels that can be attached or removed.
+_Avoid_: subtask, label

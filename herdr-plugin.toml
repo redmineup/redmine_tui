@@ -1,0 +1,22 @@
+id = "bkv.redmine"
+name = "redmine"
+version = "0.1.0"
+min_herdr_version = "0.9.3"
+platforms = ["macos", "linux"]
+description = "Browse Redmine issues and Helpdesk tickets, reply safely, and hand issues to coding agents."
+
+[[build]]
+platforms = ["macos", "linux"]
+command = ["cargo", "install", "--path", ".", "--root", ".", "--locked"]
+
+[[panes]]
+id = "pane"
+title = "redmine"
+placement = "split"
+command = ["bin/herdr-redmine"]
+
+[[actions]]
+id = "open"
+title = "redmine: open pane"
+contexts = ["pane", "workspace"]
+command = ["bin/herdr-redmine", "--action", "open"]
