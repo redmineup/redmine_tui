@@ -32,3 +32,17 @@ Runtime env set by Herdr: `HERDR_PLUGIN_CONFIG_DIR`, `HERDR_WORKSPACE_ID`, `HERD
 - Redmine is the source of truth: a write counts as done only when the reloaded Server copy shows it. Server Refusals are shown with the Server's reason, never hidden.
 - Associations are local only, keyed by Agent session id, not pane (ADR-0004).
 - Helpdesk/extension support is deferred; `email_note.json` cannot set To/CC/BCC, so never fake recipient fields (ADR-0003, compat-matrix).
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are local markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
