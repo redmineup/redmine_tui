@@ -176,6 +176,10 @@ _Avoid_: thread, timeline, history
 The Detail pane showing the full Issue of whichever row is selected, without being asked.
 _Avoid_: preview, auto-open
 
+**Text selection**:
+Text marked with the mouse in the Detail pane (drag, double click for a word, triple click for a line) and copied to the system clipboard at once; unrelated to the list's selected row and to the selection of Context items.
+_Avoid_: highlight, copy mode
+
 **Rich text**:
 Textile or Markdown shown rendered — tables fitted to the pane, code highlighted, `#123` as Links; always on.
 _Avoid_: HTML mode, formatted text

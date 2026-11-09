@@ -190,6 +190,7 @@ An Association with a known session id is never matched by pane. Only a Pending 
 | 13 | A Saved query is selected, then the user picks a status filter. | The Saved query's own filters win; the status filter is ignored while a Saved query is set. |
 | 14 | The user types an Issue number in Search while a Project is selected. | The number wins over every other Filter and the Issue opens at once; Reset returns to all open Issues. |
 | 14a | The user searches for text while a Saved query is set. | The Saved query is dropped; project, status, "assigned to me", sort and group stay and apply to the matching subjects. |
+| 14b | The user drags over the Detail pane while it shows an Issue. | The dragged text is a Text selection and is copied to the clipboard; the list's selected row, the open Issue and what an Agent receives do not change. |
 | 15 | A Project's parent is private to someone else. | The Project is a root in the Project tree. |
 | 16 | The window is made taller than 100 rows. | One Page is several requests; the Page is re-aligned to its new size and reloaded. |
 | 17 | The issue pane is visible. | The list shows only number and subject; with the full-width list the extra fields appear. |
