@@ -119,7 +119,7 @@ A filter set stored on the Server by a user, public or private, applied as the S
 _Avoid_: custom query, report
 
 **Search**:
-Finding Issues by number, or by text through the Server's full-text search; replaces the other Filters for its duration.
+Finding Issues by number, or by text contained in the subject; an ordinary Filter that narrows the Issue list together with project, status, "assigned to me", sort and group. A Saved query is dropped when Search is set; an Issue number overrides every other Filter.
 _Avoid_: find, lookup
 
 **Reset**:

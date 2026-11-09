@@ -156,9 +156,9 @@ fn chips(f: &mut Frame, app: &App, a: Rect) {
         add(format!("Query: {n}"), Chip::Query, true, true);
     }
     if let Some(t) = &fl.search {
-        add(format!("Search: {t}"), Chip::Search, true, true);
+        add(format!("Subject: {t}"), Chip::Search, true, true);
     }
-    if fl.query.is_none() && fl.search.is_none() {
+    if fl.query.is_none() {
         let st = match fl.status.as_str() {
             "*" => "all".to_string(),
             o if o.parse::<i64>().is_ok() => app.statuses.iter().find(|x| x.0.to_string() == o).map(|x| x.1.clone()).unwrap_or(o.into()),
@@ -555,16 +555,27 @@ fn detail(f: &mut Frame, a: Rect, app: &App) {
                 }
             }
             app.max_scroll.set(0);
+            app.dtext.borrow_mut().clear();
             app.links.borrow_mut().clear();
             return f.render_widget(Paragraph::new(l), inner);
         }
     }
-    let (lines, links) = wrap(&l, width, d.link_sel);
+    let (mut lines, links) = wrap(&l, width, d.link_sel);
     let h = inner.height as usize;
     let max = lines.len().saturating_sub(h);
     app.max_scroll.set(max);
     app.detail_h.set(h);
     let eff = (d.scroll as usize).min(max);
+    *app.dtext.borrow_mut() = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+    app.dinner.set(inner);
+    app.dscroll.set(eff);
+    if let Some(sl) = app.sel.as_ref().filter(|x| x.id == d.id && x.tab == d.tab) {
+        for n in eff..(eff + h).min(lines.len()) {
+            if let Some((a, b)) = sl.cols(n) {
+                lines[n] = crate::select::highlight(std::mem::take(&mut lines[n]), a, b);
+            }
+        }
+    }
     let mut firsts: Vec<(i64, usize)> = vec![];
     let mut seen = std::collections::HashSet::new();
     for lp in &links {
@@ -621,7 +632,7 @@ fn modal(f: &mut Frame, app: &App) {
         Modal::Help => {
             let r = centered(full, 100, 31);
             f.render_widget(Clear, r);
-            let t = "MOUSE   click rows, headers (sort), chips (open / ✕ clear), section tabs, #123 links, bar hints, ‹ › pages · double-click opens · wheel scrolls\n        drag the border between the panes to resize\n\
+            let t = "MOUSE   click rows, headers (sort), chips (open / ✕ clear), section tabs, #123 links, bar hints, ‹ › pages · double-click opens · wheel scrolls\n        drag the border between the panes to resize · drag in the issue pane selects and copies (double click word, triple click line)\n\
 GLOBAL  ? help · Q quit · C connections · g agent sessions · e compact/expanded · F text format (auto/textile/markdown) · < > resize panes\n\
 LIST    j/k move · Enter open (or fold a group) · Tab to the issue pane · 1/2/3 section · ←/→ previous/next page\n        / search · q saved query · P project tree · f status · m mine/anyone · s sort · G group · z fold all groups\n        x reset ALL filters · Esc clears search · n/] next page · N/[ previous page · r refresh · o browser\n\
 ISSUE   Tab back to the list · 1 Overview · 2 Conversation · 3 Agents · ←/→ previous/next issue · j/k PgUp/PgDn scroll\n        n/N select next/previous #123 link · Enter or click opens it · b or Backspace goes back · Esc leaves the trail\n        c note · s status · p priority · u assignee · d download attachment · a work with agent · r refresh · o browser\n\

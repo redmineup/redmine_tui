@@ -3,7 +3,7 @@
 import json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-LOG, GETS = [], []
+LOG, GETS, RAW = [], [], []
 TOTAL = 300
 def issue(i, subj, status, desc):
     return {"id": i, "subject": subj, "description": desc, "created_on": "2026-01-01T10:00:00Z", "updated_on": f"2026-01-{(i % 28) + 1:02d}T10:00:00Z",
@@ -31,7 +31,7 @@ class H(BaseHTTPRequestHandler):
         b = json.dumps(obj).encode() if obj is not None else b""
         self.send_response(code); self.send_header("Content-Length", str(len(b))); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
-        u = urllib.parse.urlparse(self.path); p = u.path; q = dict(urllib.parse.parse_qsl(u.query)); GETS.append((p, q))
+        u = urllib.parse.urlparse(self.path); p = u.path; q = dict(urllib.parse.parse_qsl(u.query)); GETS.append((p, q)); RAW.append((p, u.query))
         if self.headers.get("X-Redmine-API-Key") != "k3y": return self.send(401, {})
         if p == "/users/current.json": return self.send(200, {"user": {"firstname": "Mock", "lastname": "User"}})
         if p == "/issue_statuses.json": return self.send(200, {"issue_statuses": [{"id": 1, "name": "New"}, {"id": 2, "name": "In Progress"}]})
@@ -52,7 +52,9 @@ cfgdir = tempfile.mkdtemp()
 open(f"{cfgdir}/config.toml", "w").write(f'active = "smoke"\npage_size = 25\n[[connection]]\nname = "smoke"\nurl = "http://127.0.0.1:{port}"\nauth = "apikey"\nallow_http = true\n')
 exe = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "debug", "herdr-redmine"))
 subprocess.run([exe, "--store-secret", "smoke", "api_key"], input=b"k3y", check=True, env=dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir))
-env = dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir, TERM="xterm-256color")
+fakebin = tempfile.mkdtemp(); clip = f"{fakebin}/clip.txt"
+open(f"{fakebin}/pbcopy", "w").write(f"#!/bin/sh\ncat > {clip}\n"); os.chmod(f"{fakebin}/pbcopy", 0o755)
+env = dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir, TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
 pid, fd = pty.fork()
 if pid == 0:
     os.execve(exe, [exe], env)
@@ -152,6 +154,28 @@ send("\r"); send("\r", 1.0)
 check(last_issues().get("project_id") == "2" and seen("Project:Beta"), "project picked -> filter + chip")
 send("q", 0.8); send("\r", 1.0); check(last_issues().get("query_id") == "7" and seen("Query:Mybugs"), "saved query")
 send("x", 1.0)
+# search = subject filter inside /issues.json, full rows, status/mine kept
+def raw_gets(): return [u for p, u in RAW if p == "/issues.json"][-1]
+send("m", 1.0); send("/"); send("Plain"); send("\r", 1.0)
+r = raw_gets()
+check("f%5B%5D=subject" in r and "op%5Bsubject%5D=%7E" in r and "Plain" in r and "op%5Bstatus_id%5D=o" in r and "v%5Bassigned_to_id%5D%5B%5D=me" in r, "search = subject filter + status + mine in /issues.json")
+check(seen("Subject:Plain") and seen("Assignedtome") and seen("Status:open"), "search chip next to status/mine chips")
+send("e", 0.8); check("Status" in screen()[3] and "Assignee" in screen()[3], "search results keep Status/Assignee columns"); send("e", 0.8)
+click(14, 4, 1.0); check(last_issues().get("sort", "").startswith("subject"), "sort works after search")
+send("\x1b", 1.0); check(not seen("Subject:Plain"), "Esc clears the search")
+# issue number opens the issue with focus in the pane
+send("/"); send("2"); send("\r", 1.2); check(seen("#2Plainbug") and seen("prev/next"), "number search opens the issue, pane focused")
+send("\t", 0.5)
+# mouse selection in the detail pane copies to the clipboard
+send("\x1b", 0.5); send("x", 1.0); send("\r", 1.0)
+r0 = next((n for n, l in enumerate(screen()) if "Assignee" in l and l.find("Assignee") > 50), None)
+if r0 is not None:
+    c0 = screen()[r0].find("Assignee"); send(f"\x1b[<0;{c0+1};{r0+1}M", 0.2); send(f"\x1b[<32;{c0+8};{r0+1}M", 0.2); send(f"\x1b[<0;{c0+8};{r0+1}m", 1.5)
+    check(os.path.exists(clip) and open(clip).read().startswith("Assignee"), "drag in the issue pane copies the selected text")
+    send(f"\x1b[<0;{c0+1};{r0+1}M\x1b[<0;{c0+1};{r0+1}m", 0.1); send(f"\x1b[<0;{c0+1};{r0+1}M\x1b[<0;{c0+1};{r0+1}m", 0.8)
+    check(open(clip).read() == "Assignee:", "double click copies the word")
+else: check(False, "Assignee row visible in the issue pane")
+send("\t", 0.4)
 send("]", 1.0); check(last_issues().get("offset") == "33", "next page offset 33")
 send("\x1b[D", 1.0); check(last_issues().get("offset") == "0", "Left arrow = previous page")
 send("\x1b[C", 1.0); check(last_issues().get("offset") == "33", "Right arrow = next page")

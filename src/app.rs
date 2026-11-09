@@ -4,6 +4,7 @@ use crate::cfg::{self, Cfg, Conn};
 use crate::context::{self, CtxItem, Note};
 use crate::rich::{self, Fmt};
 use crate::rm::{s, Client, Err};
+use crate::select::{self, Sel};
 use crate::store::{Assoc, Store};
 use crate::tree::Tree;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -259,6 +260,12 @@ pub struct App {
     pub links: RefCell<Vec<(i64, usize)>>,
     pub detail_h: Cell<usize>,
     pub max_scroll: Cell<usize>,
+    pub sel: Option<Sel>,
+    sel_click: Option<(Instant, usize, usize, u8)>,
+    /// Detail pane as last drawn: wrapped line texts, content rect, effective scroll.
+    pub dtext: RefCell<Vec<String>>,
+    pub dinner: Cell<Rect>,
+    pub dscroll: Cell<usize>,
     pub fmt: Fmt,
     pub split: u16,
     dragging: bool,
@@ -276,6 +283,49 @@ pub struct App {
     term: Option<DefaultTerminal>,
     oauth: Option<Oauth>,
     quit: bool,
+}
+
+fn search_number(t: &str) -> Option<i64> {
+    t.trim().trim_start_matches('#').parse().ok()
+}
+
+/// Query for `/issues.json`; `f[]` filters replace the short params, so a text search restates status and "mine" in that form.
+fn issue_params(f: &Filters, sort: String) -> Vec<(&'static str, String)> {
+    let mut q = vec![];
+    if let Some(n) = f.search.as_deref().and_then(search_number) {
+        q.push(("issue_id", n.to_string()));
+        q.push(("status_id", "*".into()));
+    } else if let (Some((id, _, qp)), None) = (&f.query, &f.search) {
+        q.push(("query_id", id.to_string()));
+        if let Some(p) = qp.or(f.project.as_ref().map(|p| p.0)) {
+            q.push(("project_id", p.to_string()));
+        }
+    } else {
+        if let Some(t) = &f.search {
+            let (op, v) = match f.status.as_str() {
+                "open" => ("o", None),
+                "closed" => ("c", None),
+                "*" => ("*", None),
+                id => ("=", Some(id.to_string())),
+            };
+            q.extend([("f[]", "status_id".into()), ("op[status_id]", op.into())]);
+            q.extend(v.map(|v| ("v[status_id][]", v)));
+            if f.mine {
+                q.extend([("f[]", "assigned_to_id".into()), ("op[assigned_to_id]", "=".into()), ("v[assigned_to_id][]", "me".into())]);
+            }
+            q.extend([("f[]", "subject".into()), ("op[subject]", "~".into()), ("v[subject][]", t.clone())]);
+        } else {
+            q.push(("status_id", f.status.clone()));
+            if f.mine {
+                q.push(("assigned_to_id", "me".into()));
+            }
+        }
+        if let Some(p) = &f.project {
+            q.push(("project_id", p.0.to_string()));
+        }
+    }
+    q.push(("sort", sort));
+    q
 }
 
 fn contains(r: Rect, x: u16, y: u16) -> bool {
@@ -318,6 +368,11 @@ impl App {
             links: RefCell::new(vec![]),
             detail_h: Cell::new(0),
             max_scroll: Cell::new(0),
+            sel: None,
+            sel_click: None,
+            dtext: RefCell::new(vec![]),
+            dinner: Cell::new(Rect::default()),
+            dscroll: Cell::new(0),
             fmt,
             split,
             dragging: false,
@@ -556,7 +611,7 @@ impl App {
 
     fn rebuild_rows(&mut self) {
         let is = &mut self.issues;
-        let g = if self.filters.search.is_some() { None } else { self.filters.group.clone() };
+        let g = self.filters.group.clone();
         let mut rows = vec![];
         match g {
             None => rows.extend((0..is.items.len()).map(RowKind::Issue)),
@@ -592,40 +647,8 @@ impl App {
         let (off, lim) = (self.issues.offset, self.page_size());
         self.loaded_ps = lim;
         let c = self.client.as_ref().unwrap();
-        let mut q: Vec<(&str, String)> = vec![];
-        let r: Result<(Vec<Value>, usize), Err> = match &f.search {
-            Some(t) if t.trim().trim_start_matches('#').parse::<i64>().is_ok() => {
-                q.push(("issue_id", t.trim().trim_start_matches('#').to_string()));
-                q.push(("status_id", "*".into()));
-                c.list("/issues.json", "issues", &q, off, lim)
-            }
-            Some(t) => {
-                q.push(("q", t.clone()));
-                q.push(("issues", "1".into()));
-                let path = f.project.as_ref().map(|p| format!("/projects/{}/search.json", p.0)).unwrap_or_else(|| "/search.json".into());
-                c.list(&path, "results", &q, off, lim).map(|(r, n)| {
-                    (r.into_iter().map(|x| json!({"id": x["id"], "subject": x["title"], "project": {"name": ""}, "status": {"name": ""}, "updated_on": x["datetime"], "description": x["description"]})).collect(), n)
-                })
-            }
-            None => {
-                if let Some((id, _, qp)) = &f.query {
-                    q.push(("query_id", id.to_string()));
-                    if let Some(p) = qp.or(f.project.as_ref().map(|p| p.0)) {
-                        q.push(("project_id", p.to_string()));
-                    }
-                } else {
-                    q.push(("status_id", f.status.clone()));
-                    if f.mine {
-                        q.push(("assigned_to_id", "me".into()));
-                    }
-                    if let Some(p) = &f.project {
-                        q.push(("project_id", p.0.to_string()));
-                    }
-                }
-                q.push(("sort", self.sort_param()));
-                c.list("/issues.json", "issues", &q, off, lim)
-            }
-        };
+        let q = issue_params(&f, self.sort_param());
+        let r = c.list("/issues.json", "issues", &q, off, lim);
         self.busy = None;
         match r {
             Ok((items, total)) => {
@@ -751,7 +774,7 @@ impl App {
 
     fn search_form(&mut self) {
         let v = self.filters.search.clone().unwrap_or_default();
-        self.modal = Modal::Form(Form { title: "Search".into(), help: "Issue ID, or text (Redmine full-text search). Empty clears the search.".into(), fields: vec![Field { label: "Search".into(), val: v, secret: false }], sel: 0, kind: FormKind::Search });
+        self.modal = Modal::Form(Form { title: "Search".into(), help: "Issue number, or text in the subject. Empty clears the search.".into(), fields: vec![Field { label: "Search".into(), val: v, secret: false }], sel: 0, kind: FormKind::Search });
     }
 
     fn pick_status_filter(&mut self) {
@@ -977,7 +1000,83 @@ impl App {
         self.hits.borrow().iter().rev().find(|(r, _)| contains(*r, x, y)).map(|(_, h)| h.clone())
     }
 
+    fn dpos(&self, x: u16, y: u16, clamp: bool) -> Option<(usize, usize)> {
+        let r = self.dinner.get();
+        let n = self.dtext.borrow().len();
+        if n == 0 || r.width == 0 || r.height == 0 || (!clamp && !contains(r, x, y)) {
+            return None;
+        }
+        let (row, col) = (y.clamp(r.y, r.y + r.height - 1) - r.y, x.clamp(r.x, r.x + r.width - 1) - r.x);
+        Some(((self.dscroll.get() + row as usize).min(n - 1), col as usize))
+    }
+
+    fn copy_sel(&mut self) {
+        let Some(s) = &self.sel else { return };
+        let (lo, hi) = s.ordered();
+        let t = select::text(&self.dtext.borrow(), lo, hi);
+        if t.is_empty() {
+            return;
+        }
+        match agent::copy(&t) {
+            Ok(_) => self.ok(format!("Copied {} characters", t.chars().count())),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn start_select(&mut self, x: u16, y: u16) {
+        let (Some(p), Some((id, tab))) = (self.dpos(x, y, false), self.detail.as_ref().map(|d| (d.id, d.tab))) else { return };
+        let n = match self.sel_click {
+            Some((t, l, c, n)) if t.elapsed() < Duration::from_millis(450) && (l, c) == p => n % 3 + 1,
+            _ => 1,
+        };
+        self.sel_click = Some((Instant::now(), p.0, p.1, n));
+        let (anchor, extent) = {
+            let lines = self.dtext.borrow();
+            match n {
+                1 => (p, p),
+                2 => {
+                    let (a, b) = select::word(&lines[p.0], p.1);
+                    ((p.0, a), (p.0, b))
+                }
+                _ => ((p.0, 0), (p.0, unicode_width::UnicodeWidthStr::width(lines[p.0].as_str()).saturating_sub(1))),
+            }
+        };
+        self.sel = Some(Sel { id, tab, anchor, extent, live: n == 1 });
+        if n > 1 {
+            self.copy_sel();
+        }
+    }
+
     fn mouse(&mut self, m: MouseEvent) {
+        if self.sel.as_ref().is_some_and(|s| s.live) {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let (r, eff) = (self.dinner.get(), self.dscroll.get());
+                    if let Some(d) = self.detail.as_mut() {
+                        if m.row < r.y {
+                            d.scroll = eff.saturating_sub(1) as u16;
+                        } else if m.row >= r.y + r.height {
+                            d.scroll = (eff + 1) as u16;
+                        }
+                    }
+                    if let Some(p) = self.dpos(m.column, m.row, true) {
+                        self.sel.as_mut().unwrap().extent = p;
+                    }
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    let s = self.sel.as_mut().unwrap();
+                    s.live = false;
+                    if s.anchor == s.extent {
+                        self.sel = None;
+                    } else {
+                        self.copy_sel();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match m.kind {
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
                 let (x, w) = self.split_area.get();
@@ -998,6 +1097,12 @@ impl App {
         if matches!(h, Hit::Divider) && m.kind == MouseEventKind::Down(MouseButton::Left) {
             self.dragging = true;
             return;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.sel = None;
+            if matches!(h, Hit::DetailArea) && matches!(self.modal, Modal::None) {
+                self.start_select(m.column, m.row);
+            }
         }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1129,6 +1234,7 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) {
+        self.sel = None;
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             self.quit = true;
             return;
@@ -1782,7 +1888,13 @@ impl App {
             FormKind::Search => {
                 let q = f.fields[0].val.trim().to_string();
                 self.filters.search = (!q.is_empty()).then_some(q);
+                if self.filters.search.is_some() {
+                    self.filters.query = None;
+                }
                 self.refilter();
+                if let Some(n) = self.filters.search.as_deref().and_then(search_number) {
+                    self.open_issue(n, false);
+                }
             }
             FormKind::NewConn => match self.submit_conn(&f) {
                 Ok(name) => {
@@ -2018,4 +2130,40 @@ fn live_for(a: &Assoc, live: &[Live]) -> Option<Live> {
 
 pub fn live_label(l: &Live) -> String {
     format!("{} [{}] {} · {} · {}", l.agent, l.status, l.pane, l.title.chars().take(40).collect::<String>(), l.cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filters(search: Option<&str>) -> Filters {
+        Filters { search: search.map(String::from), ..Filters::default() }
+    }
+
+    fn has(q: &[(&str, String)], k: &str, v: &str) -> bool {
+        q.iter().any(|(a, b)| *a == k && b == v)
+    }
+
+    #[test]
+    fn text_search_is_a_subject_filter_with_status_and_mine() {
+        let q = issue_params(&filters(Some("printer")), "id".into());
+        assert!(has(&q, "f[]", "subject") && has(&q, "op[subject]", "~") && has(&q, "v[subject][]", "printer"));
+        assert!(has(&q, "op[status_id]", "o") && has(&q, "v[assigned_to_id][]", "me") && has(&q, "sort", "id"));
+        assert!(!q.iter().any(|(k, _)| *k == "status_id"));
+    }
+
+    #[test]
+    fn number_search_overrides_filters_and_without_search_short_params_stay() {
+        let q = issue_params(&filters(Some("#12")), "id".into());
+        assert!(has(&q, "issue_id", "12") && has(&q, "status_id", "*") && !q.iter().any(|(k, _)| *k == "f[]"));
+        let q = issue_params(&filters(None), "id".into());
+        assert!(has(&q, "status_id", "open") && has(&q, "assigned_to_id", "me"));
+    }
+
+    #[test]
+    fn search_drops_the_saved_query_param() {
+        let mut f = filters(Some("x"));
+        f.query = Some((7, "q".into(), None));
+        assert!(!issue_params(&f, String::new()).iter().any(|(k, _)| *k == "query_id"));
+    }
 }

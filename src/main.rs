@@ -5,6 +5,7 @@ mod cfg;
 mod context;
 mod rich;
 mod rm;
+mod select;
 mod store;
 mod tree;
 mod ui;

@@ -1,5 +1,6 @@
 use serde_json::Value;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug)]
 pub struct Live {
@@ -71,4 +72,17 @@ pub fn start(kind: &str, name: &str) -> Result<Live, String> {
     herdr(&["agent", "start", name, "--kind", kind, "--pane", &pane])?;
     let g = herdr(&["agent", "get", &pane])?;
     Ok(parse(g["result"].get("agent").unwrap_or(&g["result"])))
+}
+
+/// Pipe `text` into the first clipboard tool that exists.
+pub fn copy(text: &str) -> Result<(), String> {
+    let tools: [(&str, &[&str]); 4] = [("pbcopy", &[]), ("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])];
+    for (cmd, args) in tools {
+        let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { continue };
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(text.as_bytes());
+        }
+        return if child.wait().map(|s| s.success()).unwrap_or(false) { Ok(()) } else { Err(format!("{cmd} failed")) };
+    }
+    Err("no clipboard tool found: install wl-clipboard, xclip or xsel".into())
 }
