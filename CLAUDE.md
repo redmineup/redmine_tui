@@ -8,6 +8,10 @@ A Herdr plugin (`herdr-plugin.toml`, id `bkv.redmine`): a ratatui TUI, one Rust 
 
 ## Commands
 
+`cargo` is not on the agent shell's `PATH`: prepend `~/.rustup/toolchains/stable-aarch64-apple-darwin/bin`.
+
+**Done** means `cargo clippy -- -D warnings`, `cargo test` and `python3 scripts/smoke.py` pass AND `bin/` is rebuilt with `cargo install --path . --root . --locked`. Herdr runs `bin/herdr-redmine`, never `target/`, and a running pane keeps its old binary until reopened: tell the user to reopen it. A git pre-commit hook (`.githooks`, enabled with `git config core.hooksPath .githooks`) runs clippy and tests.
+
 - Build: `cargo build` (smoke test expects `target/debug/herdr-redmine`)
 - Unit tests: `cargo test` (single: `cargo test <name>`); tests live inline in `rich.rs`, `tree.rs`, `context.rs`
 - End-to-end smoke: `python3 scripts/smoke.py` — mock Redmine on localhost plus the real TUI in a pty. Uses the macOS keychain (API-key auth), so it is macOS-only.
@@ -45,4 +49,4 @@ Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Single-context; the rules for reading `GLOSSARY.md` and `docs/adr/` are in `docs/agents/domain.md`, and the constraints that bite are under "Domain docs" above.

@@ -274,7 +274,7 @@ pub struct App {
     loaded_ps: usize,
     pub hits: RefCell<Vec<(Rect, Hit)>>,
     rcache: RefCell<HashMap<u64, Vec<Line<'static>>>>,
-    projects: Option<(String, Vec<(i64, String, String, Option<i64>)>)>,
+    projects: Option<(String, Vec<ProjectRow>)>,
     last_click: Option<(Instant, u16, u16)>,
     pending: Option<(Instant, i64)>,
     dcache: HashMap<i64, Detail>,
@@ -284,6 +284,8 @@ pub struct App {
     oauth: Option<Oauth>,
     quit: bool,
 }
+
+type ProjectRow = (i64, String, String, Option<i64>);
 
 fn search_number(t: &str) -> Option<i64> {
     t.trim().trim_start_matches('#').parse().ok()
@@ -462,15 +464,14 @@ impl App {
                 self.poll_oauth();
                 self.dirty = true;
             }
-            if let Some((t, id)) = self.pending {
-                if t.elapsed() >= Duration::from_millis(250) {
+            if let Some((t, id)) = self.pending
+                && t.elapsed() >= Duration::from_millis(250) {
                     self.pending = None;
                     if self.cur_id() == Some(id) && matches!(self.modal, Modal::None) {
                         self.load_detail(id, true, false);
                     }
                     self.dirty = true;
                 }
-            }
             if event::poll(Duration::from_millis(100)).unwrap_or(false) {
                 match event::read() {
                     Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => self.key(k),
@@ -657,11 +658,10 @@ impl App {
                 self.issues.stale = false;
                 self.issues.sel = 0;
                 self.rebuild_rows();
-                if let Some(id) = keep {
-                    if let Some(p) = self.issues.rows.iter().position(|r| matches!(r, RowKind::Issue(i) if self.issues.items[*i]["id"].as_i64() == Some(id))) {
+                if let Some(id) = keep
+                    && let Some(p) = self.issues.rows.iter().position(|r| matches!(r, RowKind::Issue(i) if self.issues.items[*i]["id"].as_i64() == Some(id))) {
                         self.issues.sel = p;
                     }
-                }
                 self.msg = (String::new(), false);
             }
             Err(e) => {
@@ -1615,13 +1615,11 @@ impl App {
         }
         if let Some(st) = &self.store {
             for a in st.for_workspace(&self.workspace) {
-                if let Some(l) = live_for(&a, &self.live) {
-                    if a.session_id.is_none() {
-                        if let Some(sid) = &l.session {
+                if let Some(l) = live_for(&a, &self.live)
+                    && a.session_id.is_none()
+                        && let Some(sid) = &l.session {
                             st.learn_session(a.id, sid);
                         }
-                    }
-                }
             }
         }
     }
@@ -1721,22 +1719,20 @@ impl App {
                 }
             }
         };
-        if let Some(st) = &self.store {
-            if let Err(e) = st.add(&conn, id, &subject, &self.workspace, &live.agent, live.session.as_deref(), &live.pane) {
+        if let Some(st) = &self.store
+            && let Err(e) = st.add(&conn, id, &subject, &self.workspace, &live.agent, live.session.as_deref(), &live.pane) {
                 return self.fail(format!("Association not saved: {e}"));
             }
-        }
         if associate_only {
             return self.ok(format!("Associated #{id} with {}", live_label(&live)));
         }
         let mut dl_err = vec![];
         let _ = std::fs::create_dir_all(&c.att_dir);
         for i in c.items.iter().filter(|i| i.on) {
-            if let (Some((name, url)), Some(cl)) = (&i.attach, &self.client) {
-                if let Err(e) = cl.download(url, &std::path::Path::new(&c.att_dir).join(name)) {
+            if let (Some((name, url)), Some(cl)) = (&i.attach, &self.client)
+                && let Err(e) = cl.download(url, &std::path::Path::new(&c.att_dir).join(name)) {
                     dl_err.push(format!("{name}: {e}"));
                 }
-            }
         }
         self.busy("Sending context to agent…");
         let r = agent::prompt(&live.pane, &text);
@@ -2070,11 +2066,10 @@ impl App {
             PickKind::Agent => {
                 if let Some(k) = val.strip_prefix("new:") {
                     self.open_ctx(Target::New(k.to_string()));
-                } else if let Some(pane) = val.strip_prefix("pane:") {
-                    if let Some(l) = self.live.iter().find(|l| l.pane == pane).cloned() {
+                } else if let Some(pane) = val.strip_prefix("pane:")
+                    && let Some(l) = self.live.iter().find(|l| l.pane == pane).cloned() {
                         self.open_ctx(Target::Existing(l));
                     }
-                }
             }
             PickKind::Relink(id) => {
                 if let (Some(l), Some(st)) = (self.live.iter().find(|l| l.pane == val).cloned(), &self.store) {

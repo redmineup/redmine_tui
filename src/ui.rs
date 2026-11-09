@@ -334,12 +334,11 @@ fn issue_list(f: &mut Frame, a: Rect, app: &App) {
 
 fn right_pane(f: &mut Frame, a: Rect, app: &App) {
     let cur = app.cur_id();
-    if let (Some((eid, msg)), Some(id)) = (&app.detail_err, cur) {
-        if *eid == id {
+    if let (Some((eid, msg)), Some(id)) = (&app.detail_err, cur)
+        && *eid == id {
             let l = vec![Line::from(Span::styled(format!("#{id}: {msg}"), Style::default().fg(Color::Red))), Line::from(Span::styled("r retries", dim()))];
             return f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }).block(Block::bordered().border_style(focus_border(false))), a);
         }
-    }
     match (&app.detail, cur) {
         (Some(d), Some(id)) if d.id == id || app.pinned() => detail(f, a, app),
         (_, Some(_)) => placeholder(f, a, app),

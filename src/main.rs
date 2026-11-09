@@ -40,11 +40,10 @@ fn action(name: &str) -> i32 {
     }
     let mut a: Vec<String> = ["plugin", "pane", "open", "--plugin", cfg::PLUGIN_ID, "--entrypoint", "pane", "--placement", "split", "--direction", "right"].iter().map(|s| s.to_string()).collect();
     if let Ok(p) = std::env::var("HERDR_PANE_ID") {
-        if let Ok(v) = agent::herdr(&["pane", "current", "--pane", &p]) {
-            if let Some(c) = v["result"]["pane"]["cwd"].as_str() {
+        if let Ok(v) = agent::herdr(&["pane", "current", "--pane", &p])
+            && let Some(c) = v["result"]["pane"]["cwd"].as_str() {
                 a.extend(["--cwd".into(), c.into()]);
             }
-        }
         a.extend(["--target-pane".into(), p]);
     }
     let refs: Vec<&str> = a.iter().map(String::as_str).collect();

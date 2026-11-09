@@ -197,10 +197,9 @@ enum Body {
 
 fn err_text(r: ureq::Response) -> String {
     let t = r.into_string().unwrap_or_default();
-    if let Ok(v) = serde_json::from_str::<Value>(&t) {
-        if let Some(a) = v["errors"].as_array() {
+    if let Ok(v) = serde_json::from_str::<Value>(&t)
+        && let Some(a) = v["errors"].as_array() {
             return clean(&a.iter().map(|e| e.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("; "));
         }
-    }
     if t.trim_start().starts_with('<') { String::new() } else { clean(&t.chars().take(200).collect::<String>()) }
 }

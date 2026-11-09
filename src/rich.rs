@@ -10,6 +10,17 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+fn cached(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).unwrap())
+}
+
+macro_rules! re {
+    ($p:expr) => {{
+        static R: OnceLock<Regex> = OnceLock::new();
+        cached(&R, $p)
+    }};
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Fmt {
     Auto,
@@ -136,8 +147,8 @@ pub fn textile_to_md(t: &str) -> String {
             continue;
         }
         if let Some(rest) = line.trim_start().strip_prefix("<pre>").or_else(|| line.trim_start().strip_prefix("pre. ")) {
-            let lang = Regex::new(r#"<code class="(\w+)""#).unwrap().captures(rest).map(|c| c[1].to_string()).unwrap_or_default();
-            let rest = Regex::new(r"<code[^>]*>").unwrap().replace(rest, "").to_string();
+            let lang = re!(r#"<code class="(\w+)""#).captures(rest).map(|c| c[1].to_string()).unwrap_or_default();
+            let rest = re!(r"<code[^>]*>").replace(rest, "").to_string();
             pre_dot = line.trim_start().starts_with("pre. ");
             out.push(format!("```{lang}"));
             if rest.contains("</pre>") {
@@ -168,7 +179,7 @@ pub fn textile_to_md(t: &str) -> String {
             let ind = "  ".repeat(c[1].len() - 1);
             let m = if c[1].starts_with('#') { "1." } else { "-" };
             l = format!("{ind}{m} {}", &c[2]);
-        } else if let Some(c) = Regex::new(r"^p[<>=()]*\.\s+(.*)$").unwrap().captures(&l) {
+        } else if let Some(c) = re!(r"^p[<>=()]*\.\s+(.*)$").captures(&l) {
             l = c[1].to_string();
         }
         for (re, rep) in rules {
@@ -272,9 +283,9 @@ impl R {
         };
         for (ri, r) in rows.iter().enumerate() {
             let mut sp = vec![];
-            for i in 0..n {
-                let c = cut(r.get(i).map(String::as_str).unwrap_or(""), w[i]);
-                let pad = w[i].saturating_sub(c.width());
+            for (i, &wi) in w.iter().enumerate().take(n) {
+                let c = cut(r.get(i).map(String::as_str).unwrap_or(""), wi);
+                let pad = wi.saturating_sub(c.width());
                 let st = if ri == 0 { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
                 sp.push(Span::styled(format!(" {c}{} ", " ".repeat(pad)), st));
                 if i + 1 < n {
@@ -414,11 +425,10 @@ fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
                     r.text("]");
                 }
                 TagEnd::TableCell => {
-                    if let (Some(c), Some(t)) = (r.cell.take(), &mut r.table) {
-                        if let Some(row) = t.last_mut() {
+                    if let (Some(c), Some(t)) = (r.cell.take(), &mut r.table)
+                        && let Some(row) = t.last_mut() {
                             row.push(c);
                         }
-                    }
                 }
                 TagEnd::Table => {
                     if let Some(t) = r.table.take() {

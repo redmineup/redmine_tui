@@ -59,6 +59,7 @@ impl Store {
     }
 
     /// Same session (or same pane while the session id is still unknown) updates in place; otherwise inserts.
+    #[allow(clippy::too_many_arguments)]
     pub fn add(&self, conn: &str, issue: i64, subject: &str, ws: &str, agent: &str, session: Option<&str>, pane: &str) -> Result<(), String> {
         let now = cfg::now() as i64;
         let existing = self.for_issue(conn, issue, ws).into_iter().find(|a| match (&a.session_id, session) {
