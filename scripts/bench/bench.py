@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Token and call benchmarks of the herdr-redmine CLI against the mock Redmine (stdlib only, macOS: API keys use the keychain).
+"""Token and call benchmarks of the redmine_tui CLI against the mock Redmine (stdlib only, macOS: API keys use the keychain).
 
-Run from the repository root after `cargo build`:   python3 scripts/bench/bench.py [--runs 3] [--bin target/debug/herdr-redmine]
+Run from the repository root after `cargo build`:   python3 scripts/bench/bench.py [--runs 3] [--bin target/debug/redmine_tui]
 Writes docs/benchmarks.md and docs/benchmarks.raw.json (override with --out-md / --out-json). See docs/benchmarks.md for the
 method and its limits. What is measured is TASKS: each task has a success check, and the headline number is tokens per
 SUCCESSFULLY completed task, not bytes per response.
@@ -322,7 +322,7 @@ def markdown(results, runs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "herdr-redmine"))
+    ap.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "redmine_tui"))
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--tasks", default="", help="comma separated, e.g. T1,T4 (default all)")
     ap.add_argument("--out-md", default=os.path.join(ROOT, "docs", "benchmarks.md"),

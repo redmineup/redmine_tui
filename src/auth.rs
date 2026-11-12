@@ -54,10 +54,13 @@ fn http_err(e: ureq::Error) -> String {
     }
 }
 
-fn token_request(c: &Conn, secret: &str, form: &[(&str, &str)]) -> Result<Tokens, String> {
+fn token_request(c: &Conn, secret: Option<&str>, form: &[(&str, &str)]) -> Result<Tokens, String> {
     let url = format!("{}/oauth/token", c.url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
-    let mut f = vec![("client_id", c.client_id.as_str()), ("client_secret", secret)];
+    let mut f = vec![("client_id", c.client_id.as_str())];
+    if let Some(s) = secret {
+        f.push(("client_secret", s));
+    }
     f.extend_from_slice(form);
     let v: serde_json::Value = agent.post(&url).send_form(&f).map_err(http_err)?.into_json().map_err(|e| e.to_string())?;
     let access = v["access_token"].as_str().ok_or("no access_token in response")?.to_string();
@@ -65,7 +68,7 @@ fn token_request(c: &Conn, secret: &str, form: &[(&str, &str)]) -> Result<Tokens
     Ok(Tokens { access, refresh: v["refresh_token"].as_str().map(String::from), expires_at })
 }
 
-pub fn refresh(c: &Conn, secret: &str, t: &Tokens) -> Result<Tokens, String> {
+pub fn refresh(c: &Conn, secret: Option<&str>, t: &Tokens) -> Result<Tokens, String> {
     let r = t.refresh.as_deref().ok_or("no refresh token")?;
     let mut n = token_request(c, secret, &[("grant_type", "refresh_token"), ("refresh_token", r)])?;
     if n.refresh.is_none() {
@@ -87,28 +90,59 @@ pub fn server_supports_oauth(c: &Conn) -> Result<bool, String> {
     }
 }
 
-/// Opens the browser, waits on the loopback listener, exchanges the code. Blocks up to 3 minutes.
-pub fn login(c: &Conn, secret: &str, cancel: Arc<AtomicBool>, announce: impl Fn(String)) -> Result<Tokens, String> {
-    login_with(c, secret, cancel, announce, true)
+/// Gives the authorization code the user pasted (out-of-band mode only); polls `cancel` while it waits.
+pub type CodeReader<'a> = &'a dyn Fn(&AtomicBool) -> Result<String, String>;
+
+/// Opens the browser, waits on the loopback listener (or, for an out-of-band Connection, for the pasted code), exchanges the code. Blocks up to 3 minutes.
+pub fn login(c: &Conn, secret: Option<&str>, cancel: Arc<AtomicBool>, announce: impl Fn(String), read_code: CodeReader) -> Result<Tokens, String> {
+    login_with(c, secret, cancel, announce, true, read_code)
 }
 
 /// `open_browser` false (headless): only `announce` the authorization URL and wait for the redirect to the loopback port.
-pub fn login_with(c: &Conn, secret: &str, cancel: Arc<AtomicBool>, announce: impl Fn(String), open_browser: bool) -> Result<Tokens, String> {
-    let port = if c.port == 0 { 53682 } else { c.port };
-    let l = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
-    l.set_nonblocking(true).map_err(|e| e.to_string())?;
+pub fn login_with(c: &Conn, secret: Option<&str>, cancel: Arc<AtomicBool>, announce: impl Fn(String), open_browser: bool, read_code: CodeReader) -> Result<Tokens, String> {
+    let l = if c.oob {
+        None
+    } else {
+        let port = if c.port == 0 { 53682 } else { c.port };
+        let l = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Some(l)
+    };
     let verifier = rand_b64(32);
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let state = rand_b64(16);
-    let url = auth_url(c, &state, &challenge);
+    // passive: the user presses Authorize on the application page (the redirect, or for `oob` the shown code, comes from there); no state or challenge exists to send or check
+    let passive = c.passive;
+    let url = if passive { format!("{}/oauth/applications", c.url.trim_end_matches('/')) } else { auth_url(c, &state, &challenge) };
     announce(url.clone());
-    if open_browser {
+    if open_browser && !passive {
         let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         let _ = std::process::Command::new(opener).arg(&url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
     }
 
+    let redirect = cfg::redirect_uri(c);
+    let code = match &l {
+        Some(l) => loopback_code(l, &cancel, (!passive).then_some(state.as_str()))?,
+        None => {
+            let pasted = read_code(&cancel)?;
+            let code = pasted.trim().trim_start_matches("Authorization code:").trim().to_string();
+            if code.is_empty() {
+                return Err("empty authorization code".into());
+            }
+            code
+        }
+    };
+    let mut form = vec![("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", &redirect)];
+    if !passive {
+        form.push(("code_verifier", &verifier));
+    }
+    token_request(c, secret, &form)
+}
+
+/// Waits on the loopback listener for the redirect to `/callback` and returns its `code`.
+fn loopback_code(l: &TcpListener, cancel: &AtomicBool, state: Option<&str>) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(180);
-    let code = loop {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
@@ -135,7 +169,7 @@ pub fn login_with(c: &Conn, secret: &str, cancel: Arc<AtomicBool>, announce: imp
             continue;
         };
         let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
-        if q.get("state") != Some(&state) {
+        if state.is_some() && q.get("state").map(String::as_str) != state {
             reply(&mut s, "400 Bad Request", "State mismatch");
             continue;
         }
@@ -146,14 +180,9 @@ pub fn login_with(c: &Conn, secret: &str, cancel: Arc<AtomicBool>, announce: imp
         match q.get("code") {
             Some(code) => {
                 reply(&mut s, "200 OK", "herdr-redmine: authorized");
-                break code.clone();
+                return Ok(code.clone());
             }
             None => reply(&mut s, "400 Bad Request", "Missing code"),
         }
-    };
-    token_request(
-        c,
-        secret,
-        &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &cfg::redirect_uri(c)), ("code_verifier", &verifier)],
-    )
+    }
 }

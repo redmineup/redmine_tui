@@ -82,7 +82,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         View::Detail => "Issue",
         View::Agents => "Agents",
     };
-    let mut h = vec![Span::styled(" herdr-redmine ", bold().fg(Color::Cyan))];
+    let mut h = vec![Span::styled(" redmine_tui ", bold().fg(Color::Cyan))];
     if app.client.is_some() {
         h.push(Span::raw(format!("{} ({}) ", app.cfg.active, app.user)));
     } else {

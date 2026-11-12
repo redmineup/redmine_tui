@@ -8,7 +8,7 @@ from mock_redmine import LOG, GETS, RAW, ISSUES, start
 srv, port = start()
 cfgdir = tempfile.mkdtemp()
 open(f"{cfgdir}/config.toml", "w").write(f'active = "smoke"\npage_size = 25\n[[connection]]\nname = "smoke"\nurl = "http://127.0.0.1:{port}"\nauth = "apikey"\nallow_http = true\n')
-exe = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "debug", "herdr-redmine"))
+exe = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "debug", "redmine_tui"))
 os.environ["HERDR_REDMINE_SECRET_FILE"] = f"{cfgdir}/secrets.json"  # file store: the OS keychain is never touched (ADR-0015)
 subprocess.run([exe, "--store-secret", "smoke", "api_key"], input=b"k3y", check=True, env=dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir))
 fakebin = tempfile.mkdtemp(); clip = f"{fakebin}/clip.txt"

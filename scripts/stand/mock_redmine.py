@@ -274,10 +274,12 @@ def oauth_get(h, p, q):
     if p == "/oauth/authorize":
         # the "browser step": the user is logged in and presses Authorize, so the Server redirects to the loopback callback
         if not q.get("client_id") or not q.get("redirect_uri"): h.send(400, {"error": "invalid_request"}); return True
-        if q["client_id"] != CLIENT_ID or not re.fullmatch(r"http://127\.0\.0\.1:\d+/callback", q["redirect_uri"]): h.send(400, {"error": "invalid_client_or_redirect"}); return True
+        oob = q["redirect_uri"] == "urn:ietf:wg:oauth:2.0:oob"
+        if q["client_id"] != CLIENT_ID or not (oob or re.fullmatch(r"http://127\.0\.0\.1:\d+/callback", q["redirect_uri"])): h.send(400, {"error": "invalid_client_or_redirect"}); return True
         code = f"code-{os.urandom(6).hex()}"
         OAUTH["codes"][code] = {"challenge": q.get("code_challenge"), "redirect": q["redirect_uri"]}
-        loc = q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": code, "state": q.get("state", "")})
+        if oob: h.send(200, {"code": code}); return True  # out-of-band: the Server shows the code (JSON here) instead of redirecting
+        loc = q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": code, **({"state": q["state"]} if q.get("state") else {})})
         h.send_response(302); h.send_header("Location", loc); h.send_header("Content-Length", "0"); h.end_headers(); return True
     h.send(404, {}); return True
 def oauth_token(h):
@@ -289,7 +291,7 @@ def oauth_token(h):
         c = OAUTH["codes"].pop(f.get("code"), None)
         if not c or c["redirect"] != f.get("redirect_uri"): return h.send(400, {"error": "invalid_grant"})
         want = base64.urlsafe_b64encode(hashlib.sha256(f.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()
-        if want != c["challenge"]: return h.send(400, {"error": "invalid_grant", "error_description": "PKCE verification failed"})
+        if c["challenge"] and want != c["challenge"]: return h.send(400, {"error": "invalid_grant", "error_description": "PKCE verification failed"})
         return h.send(200, oauth_new_tokens())
     if f.get("grant_type") == "refresh_token":
         if OAUTH["fail_refresh"] or f.get("refresh_token") not in OAUTH["refresh"]: return h.send(400, {"error": "invalid_grant", "error_description": "The provided refresh token is invalid, expired or revoked"})

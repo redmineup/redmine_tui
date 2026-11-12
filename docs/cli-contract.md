@@ -1,11 +1,11 @@
 # CLI contract
 
-What a caller (an Agent, a script) may rely on. The binary is `herdr-redmine` (also installed as `redmine`, the same program). Usage walkthroughs are in [cli.md](./cli.md); trust and policy in [security.md](./security.md). Machine-readable truth is `commands`, `schema <operation>` and `capabilities`; this file describes the shapes around them.
+What a caller (an Agent, a script) may rely on. The binary is `redmine_tui`. Usage walkthroughs are in [cli.md](./cli.md); trust and policy in [security.md](./security.md). Machine-readable truth is `commands`, `schema <operation>` and `capabilities`; this file describes the shapes around them.
 
 ## Invocation
 
 ```
-herdr-redmine [--connection NAME] [--profile NAME] [--format json|compact|table|text]
+redmine_tui [--connection NAME] [--profile NAME] [--format json|compact|table|text]
               [--fields a,b.c] [--view minimal|standard|full] [--limit N] [--offset N]
               [--jq PROGRAM] [--strict] [--max-output-chars N] [--dry-run] <resource> <operation> [args]
 ```

@@ -853,7 +853,7 @@ fn host_call(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
             "host.call needs params.argv: a non-empty array of strings, the arguments of one read command",
         ));
     };
-    let mut args = vec!["herdr-redmine".to_string()];
+    let mut args = vec!["redmine_tui".to_string()];
     args.extend(argv);
     let (g, req) = match crate::cli::route(&args) {
         crate::cli::Route::Run(g, req) => (g, req),

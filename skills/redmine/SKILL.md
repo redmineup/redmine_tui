@@ -1,17 +1,17 @@
 ---
 name: redmine
-description: Read and change Redmine issues through the herdr-redmine CLI (list, get, search, update, note, relate) instead of raw REST calls. Use when a task mentions a Redmine issue, ticket number, or project on a Redmine Server.
+description: Read and change Redmine issues through the redmine_tui CLI (list, get, search, update, note, relate) instead of raw REST calls. Use when a task mentions a Redmine issue, ticket number, or project on a Redmine Server.
 ---
 
 # Redmine CLI
 
-Binary: `herdr-redmine` (also installed as `redmine`, the same program). Run it, never curl the Server. Stdout is data only; errors are JSON on stderr with a non-zero exit.
+Binary: `redmine_tui`. Run it, never curl the Server. Stdout is data only; errors are JSON on stderr with a non-zero exit.
 
 ## Discover, don't guess
 
-1. `herdr-redmine commands --resource issue` lists operations and the permission each needs.
-2. `herdr-redmine schema issue.update` gives inputs, enums, output fields and caveats.
-3. `herdr-redmine capabilities` says what the CLI implements; `unknown` means not yet checked, not "works".
+1. `redmine_tui commands --resource issue` lists operations and the permission each needs.
+2. `redmine_tui schema issue.update` gives inputs, enums, output fields and caveats.
+3. `redmine_tui capabilities` says what the CLI implements; `unknown` means not yet checked, not "works".
 
 ## Read cheaply
 

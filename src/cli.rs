@@ -7,7 +7,7 @@ use std::io::IsTerminal;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "herdr-redmine",
+    name = "redmine_tui",
     about = "Redmine CLI and Herdr TUI (no arguments opens the TUI)"
 )]
 pub struct Global {
@@ -1580,7 +1580,7 @@ pub fn run(g: &Global, req: &Request) -> i32 {
 mod tests {
     use super::*;
     fn a(v: &[&str]) -> Vec<String> {
-        std::iter::once("herdr-redmine")
+        std::iter::once("redmine_tui")
             .chain(v.iter().copied())
             .map(String::from)
             .collect()

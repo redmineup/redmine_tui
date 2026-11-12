@@ -952,7 +952,7 @@ pub const CONTRACTS: &[Contract] = &[
         minimal: NONE,
         standard: NONE,
         caveats: &[
-            "Needs connections.use. Authorization-code flow with PKCE S256 for a confidential client on the fixed loopback port (ADR-0002); the client secret comes from REDMINE_OAUTH_CLIENT_SECRET_<CONNECTION> or the keyring. Tokens are stored in the keyring and never printed. Redmine older than 6.1 is refused with `oauth_unsupported`. Real-server OAuth is not verified (mock only).",
+            "Needs connections.use. Authorization-code flow with PKCE S256 (a Connection with `oob = true` uses the redirect `urn:ietf:wg:oauth:2.0:oob`: the URL is printed, then the code the Server shows is read from one line of stdin) for a confidential client on the fixed loopback port (ADR-0002); the client secret (optional, for an app made non-confidential in the Redmine database) comes from REDMINE_OAUTH_CLIENT_SECRET_<CONNECTION> or the keyring. Tokens are stored in the keyring and never printed. Redmine older than 6.1 is refused with `oauth_unsupported`. Real-server OAuth is not verified (mock only).",
         ],
         open: true,
     },
@@ -2747,7 +2747,7 @@ pub fn capabilities() -> Value {
         .map(|(k, v)| (k.to_string(), json!(v)))
         .collect();
     json!({
-        "cli": {"name": "herdr-redmine", "version": env!("CARGO_PKG_VERSION"), "formats": ["json", "compact", "table", "text"], "views": ["minimal", "standard", "full"], "global_options": GLOBAL_OPTIONS,
+        "cli": {"name": "redmine_tui", "version": env!("CARGO_PKG_VERSION"), "formats": ["json", "compact", "table", "text"], "views": ["minimal", "standard", "full"], "global_options": GLOBAL_OPTIONS,
             "exit_codes": EXIT_CODES.iter().map(|(c, m)| (c.to_string(), json!(m))).collect::<serde_json::Map<String, Value>>()},
         "operations": ops,
         "states": states,

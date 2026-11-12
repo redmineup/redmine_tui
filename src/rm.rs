@@ -32,7 +32,7 @@ impl std::fmt::Display for Err {
 
 enum Cred {
     Key(String),
-    Oauth { tokens: Tokens, secret: String, from: cfg::Source },
+    Oauth { tokens: Tokens, secret: Option<String>, from: cfg::Source },
 }
 
 pub struct Client {
@@ -87,8 +87,7 @@ impl Client {
             let (t, from) = cfg::credential(&conn.name, "tokens")
                 .ok_or_else(|| format!("not logged in; run 'auth login' (or press l in Connections), or set {}", cfg::env_vars(&conn.name, "tokens")[0]))?;
             let tokens = auth::parse_tokens(&t).ok_or_else(|| format!("the stored tokens ({}) are not valid; log in again", from.label()))?;
-            let (secret, _) = cfg::credential(&conn.name, "client_secret")
-                .ok_or_else(|| format!("no client secret stored; set {} or pipe it to --store-secret", cfg::env_vars(&conn.name, "client_secret")[0]))?;
+            let secret = cfg::credential(&conn.name, "client_secret").map(|(s, _)| s);
             Cred::Oauth { tokens, secret, from }
         };
         let agent = ureq::AgentBuilder::new()
@@ -106,7 +105,7 @@ impl Client {
     fn refresh(&self) -> Result<(), Err> {
         let mut c = self.cred.borrow_mut();
         if let Cred::Oauth { tokens, secret, from } = &mut *c {
-            let n = auth::refresh(&self.conn, secret, tokens).map_err(|e| Err::Auth(format!("{e}; run 'auth login' to log in again")))?;
+            let n = auth::refresh(&self.conn, secret.as_deref(), tokens).map_err(|e| Err::Auth(format!("{e}; run 'auth login' to log in again")))?;
             match from {
                 cfg::Source::Keyring => {
                     let _ = cfg::secret_set(&self.conn.name, "tokens", &serde_json::to_string(&n).unwrap_or_default());

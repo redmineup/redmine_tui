@@ -147,7 +147,7 @@ fn request_of(item: &Value) -> Result<(crate::cli::Global, Request), Error> {
                 "an operation is {\"id\": \"label\", \"args\": [\"issue\", \"get\", \"42\"]}: `args` is a non-empty array of strings",
             )
         })?;
-    let mut argv = vec!["herdr-redmine".to_string()];
+    let mut argv = vec!["redmine_tui".to_string()];
     argv.extend(args);
     let (g, req) = match crate::cli::route(&argv) {
         crate::cli::Route::Run(g, req) => (g, req),

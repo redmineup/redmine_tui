@@ -13,10 +13,10 @@ command = ["cargo", "install", "--path", ".", "--root", ".", "--locked"]
 id = "pane"
 title = "redmine"
 placement = "split"
-command = ["bin/herdr-redmine"]
+command = ["bin/redmine_tui"]
 
 [[actions]]
 id = "open"
 title = "redmine: open pane"
 contexts = ["pane", "workspace"]
-command = ["bin/herdr-redmine", "--action", "open"]
+command = ["bin/redmine_tui", "--action", "open"]
