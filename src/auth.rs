@@ -16,6 +16,15 @@ pub struct Tokens {
     pub expires_at: u64, // 0 = unknown
 }
 
+/// Tokens as stored in the keyring or `REDMINE_OAUTH_TOKENS_<CONN>`: the JSON of `Tokens`, or a bare access token.
+pub fn parse_tokens(s: &str) -> Option<Tokens> {
+    let s = s.trim();
+    if s.starts_with('{') {
+        return serde_json::from_str(s).ok();
+    }
+    (!s.is_empty()).then(|| Tokens { access: s.to_string(), refresh: None, expires_at: 0 })
+}
+
 fn rand_b64(n: usize) -> String {
     let mut b = vec![0u8; n];
     rand::thread_rng().fill_bytes(&mut b);
@@ -57,7 +66,7 @@ fn token_request(c: &Conn, secret: &str, form: &[(&str, &str)]) -> Result<Tokens
 }
 
 pub fn refresh(c: &Conn, secret: &str, t: &Tokens) -> Result<Tokens, String> {
-    let r = t.refresh.as_deref().ok_or("no refresh token; log in again")?;
+    let r = t.refresh.as_deref().ok_or("no refresh token")?;
     let mut n = token_request(c, secret, &[("grant_type", "refresh_token"), ("refresh_token", r)])?;
     if n.refresh.is_none() {
         n.refresh = t.refresh.clone();
@@ -65,8 +74,26 @@ pub fn refresh(c: &Conn, secret: &str, t: &Tokens) -> Result<Tokens, String> {
     Ok(n)
 }
 
+/// Whether the Server has the OAuth routes (Redmine 6.1+): `/oauth/authorize` answers something other than 404.
+/// `Err` is a connection problem, not an answer.
+pub fn server_supports_oauth(c: &Conn) -> Result<bool, String> {
+    let url = format!("{}/oauth/authorize", c.url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
+    match agent.get(&url).call() {
+        Ok(_) => Ok(true),
+        Err(ureq::Error::Status(404, _)) => Ok(false),
+        Err(ureq::Error::Status(..)) => Ok(true),
+        Err(ureq::Error::Transport(t)) => Err(format!("connection error: {t}")),
+    }
+}
+
 /// Opens the browser, waits on the loopback listener, exchanges the code. Blocks up to 3 minutes.
 pub fn login(c: &Conn, secret: &str, cancel: Arc<AtomicBool>, announce: impl Fn(String)) -> Result<Tokens, String> {
+    login_with(c, secret, cancel, announce, true)
+}
+
+/// `open_browser` false (headless): only `announce` the authorization URL and wait for the redirect to the loopback port.
+pub fn login_with(c: &Conn, secret: &str, cancel: Arc<AtomicBool>, announce: impl Fn(String), open_browser: bool) -> Result<Tokens, String> {
     let port = if c.port == 0 { 53682 } else { c.port };
     let l = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     l.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -75,8 +102,10 @@ pub fn login(c: &Conn, secret: &str, cancel: Arc<AtomicBool>, announce: impl Fn(
     let state = rand_b64(16);
     let url = auth_url(c, &state, &challenge);
     announce(url.clone());
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener).arg(&url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    if open_browser {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let _ = std::process::Command::new(opener).arg(&url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    }
 
     let deadline = Instant::now() + Duration::from_secs(180);
     let code = loop {

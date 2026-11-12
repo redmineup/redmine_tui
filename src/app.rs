@@ -246,6 +246,8 @@ pub struct App {
     pub msg: (String, bool),
     pub busy: Option<String>,
     pub expanded: Option<bool>,
+    /// Running inside a Herdr pane (see herdr_env); gates every agent feature.
+    pub herdr: bool,
     pub live: Vec<Live>,
     pub arow_sel: usize,
     pub workspace: String,
@@ -334,8 +336,17 @@ fn contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
 
+/// Section index for the 1/2/3 keys; the Agents section (3) exists only inside Herdr.
+pub fn section_key(c: char, herdr: bool) -> Option<usize> {
+    match c {
+        '1' | '2' => Some(c as usize - '1' as usize),
+        '3' if herdr => Some(2),
+        _ => None,
+    }
+}
+
 impl App {
-    pub fn new(term: DefaultTerminal) -> App {
+    pub fn new(term: DefaultTerminal, herdr: bool) -> App {
         let cfg = Cfg::load();
         let (store, err) = match Store::open() {
             Ok(s) => (Some(s), String::new()),
@@ -360,6 +371,7 @@ impl App {
             msg: (err.clone(), !err.is_empty()),
             busy: None,
             expanded: None,
+            herdr,
             live: vec![],
             arow_sel: 0,
             workspace: if ws.is_empty() { "local".into() } else { ws },
@@ -1259,7 +1271,7 @@ impl App {
         match k.code {
             KeyCode::Char('Q') => self.quit = true,
             KeyCode::Char('C') => self.view = View::Conns,
-            KeyCode::Char('g') if self.client.is_some() => {
+            KeyCode::Char('g') if self.herdr && self.client.is_some() => {
                 self.refresh_live();
                 self.arow_sel = 0;
                 self.view = View::Agents;
@@ -1396,7 +1408,7 @@ impl App {
                 Some(id) => self.open_issue(id, false),
                 None => {}
             },
-            KeyCode::Char(c @ '1'..='3') if self.detail.is_some() => self.set_section(c as usize - '1' as usize),
+            KeyCode::Char(c) if self.detail.is_some() && section_key(c, self.herdr).is_some() => self.set_section(c as usize - '1' as usize),
             KeyCode::Enter => match self.issues.rows.get(self.issues.sel) {
                 Some(RowKind::Group(..)) => self.toggle_group_row(),
                 Some(RowKind::Issue(_)) => {
@@ -1415,6 +1427,11 @@ impl App {
             KeyCode::Char('n') | KeyCode::Char(']') => self.goto_page(1),
             KeyCode::Char('N') | KeyCode::Char('[') => self.goto_page(-1),
             KeyCode::Char('/') => self.search_form(),
+            KeyCode::Char('Y') => {
+                if let Some(id) = self.cur_id() {
+                    self.copy_ctx(id, None);
+                }
+            }
             KeyCode::Char('q') => self.pick_queries(),
             KeyCode::Char('P') => self.pick_project(),
             KeyCode::Char('f') => self.pick_status_filter(),
@@ -1514,7 +1531,7 @@ impl App {
                 self.view = View::Issues;
             }
             KeyCode::Tab | KeyCode::BackTab => self.view = View::Issues,
-            KeyCode::Char(c @ '1'..='3') => self.set_section(c as usize - '1' as usize),
+            KeyCode::Char(c) if section_key(c, self.herdr).is_some() => self.set_section(c as usize - '1' as usize),
             KeyCode::Down | KeyCode::Char('j') if tab != 2 => self.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') if tab != 2 => self.scroll_by(-1),
             KeyCode::PageDown => self.scroll_by(15),
@@ -1539,6 +1556,7 @@ impl App {
                 self.open_issue(id, true)
             }
             KeyCode::Char('o') => self.browse(id),
+            KeyCode::Char('Y') => self.copy_ctx(id, None),
             KeyCode::Char('c') => {
                 self.modal = Modal::Editor(Editor { title: format!("Note on #{id}"), buf: self.draft_note.clone(), kind: EdKind::Note });
             }
@@ -1552,7 +1570,7 @@ impl App {
                 self.modal = Modal::Pick(Pick::new("Change priority", items, PickKind::Priority));
             }
             KeyCode::Char('u') => self.pick_assignee(),
-            KeyCode::Char('a') => self.pick_agent(),
+            KeyCode::Char('a') if self.herdr => self.pick_agent(),
             KeyCode::Char('d') => {
                 let atts: Vec<(String, String)> = issue["attachments"].as_array().map(|a| a.iter().map(|x| (format!("{} ({} bytes)", s(&x["filename"]), s(&x["filesize"])), format!("{}\n{}", s(&x["filename"]).replace('/', "_"), s(&x["content_url"])))).collect()).unwrap_or_default();
                 if atts.is_empty() {
@@ -1693,11 +1711,38 @@ impl App {
         self.modal = Modal::Pick(Pick::new("Work with agent", items, PickKind::Agent));
     }
 
-    fn open_ctx(&mut self, target: Target) {
-        let Some(d) = &self.detail else { return };
+    fn default_ctx_items(&self) -> Option<(Vec<CtxItem>, String)> {
+        let d = self.detail.as_ref()?;
         let att_dir = cfg::dir().join("attachments").join(&self.cfg.active).join(d.id.to_string()).to_string_lossy().to_string();
-        let items = context::ctx_items(&d.issue, &d.notes, self.cfg.recent_messages, &att_dir);
+        Some((context::ctx_items(&d.issue, &d.notes, self.cfg.recent_messages, &att_dir), att_dir))
+    }
+
+    fn open_ctx(&mut self, target: Target) {
+        let Some((items, att_dir)) = self.default_ctx_items() else { return };
         self.modal = Modal::Ctx(Ctx { items, sel: 0, redact: false, budget: self.cfg.context_budget, target, scroll: 0, att_dir });
+    }
+
+    /// Y: the Context as the preview would show it (default selection), or exactly the preview's text when `shown` is given.
+    fn copy_ctx(&mut self, id: i64, shown: Option<&Ctx>) {
+        if self.detail.as_ref().map(|d| d.id) != Some(id) {
+            self.load_detail(id, false, false);
+        }
+        let Some(d) = self.detail.as_ref().filter(|d| d.id == id) else { return };
+        let subject = s(&d.issue["subject"]);
+        let def;
+        let (items, redact, budget) = match shown {
+            Some(c) => (&c.items, c.redact, c.budget),
+            None => {
+                let Some((items, _)) = self.default_ctx_items() else { return };
+                def = items;
+                (&def, false, self.cfg.context_budget)
+            }
+        };
+        let text = context::render(&self.cfg.active, id, &subject, items, redact, budget);
+        match agent::copy(&text) {
+            Ok(_) => self.ok(context::copy_status(id, &text, items)),
+            Err(e) => self.fail(format!("Cannot copy #{id} context: {e}")),
+        }
     }
 
     fn send_ctx(&mut self, c: Ctx, associate_only: bool) {
@@ -1870,6 +1915,11 @@ impl App {
                     KeyCode::PageUp => c.scroll = c.scroll.saturating_sub(10),
                     KeyCode::Enter => return self.send_ctx(c, false),
                     KeyCode::Char('A') => return self.send_ctx(c, true),
+                    KeyCode::Char('Y') => {
+                        if let Some(id) = self.detail.as_ref().map(|d| d.id) {
+                            self.copy_ctx(id, Some(&c));
+                        }
+                    }
                     _ => {}
                 }
                 if k.code != KeyCode::Esc {
@@ -2133,6 +2183,13 @@ mod tests {
 
     fn filters(search: Option<&str>) -> Filters {
         Filters { search: search.map(String::from), ..Filters::default() }
+    }
+
+    #[test]
+    fn section_keys_stop_before_agents_outside_herdr() {
+        assert_eq!([section_key('1', true), section_key('2', true), section_key('3', true)], [Some(0), Some(1), Some(2)]);
+        assert_eq!([section_key('1', false), section_key('2', false), section_key('3', false)], [Some(0), Some(1), None]);
+        assert_eq!(section_key('4', true), None);
     }
 
     fn has(q: &[(&str, String)], k: &str, v: &str) -> bool {

@@ -1,0 +1,5 @@
+# An unanswered write is ambiguous and is never retried
+
+When a non-idempotent write (create, note, update, relation) fails after the request may have left the machine (timeout, dropped connection), the CLI reports `ambiguous_write` (exit 9, `retryable:false`) and does not send it again. Redmine has no idempotency keys, so a retry can post the same Note or create the same Issue twice. A failure before sending (connection refused, DNS) is `network` (exit 8, retryable). After any answered write the CLI reloads the Issue and reports `verified` as true, false (with the mismatched fields) or `"unknown"` when the reload failed; a Note counts as verified only when a journal newer than the newest one seen before the write carries the text, so an older identical Note never counts. The caller re-reads the Issue and decides.
+
+Considered: one automatic retry after re-reading the Issue. Rejected because the reload cannot tell "never applied" from "applied but not yet visible", and a wrong guess duplicates data silently. `--if-updated-at` is not offered: stock Redmine has no conditional write, so it would only narrow the race window and look safer than it is.

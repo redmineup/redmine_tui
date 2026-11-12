@@ -9,6 +9,7 @@ pub enum Err {
     Http(u16, String), // server answered
     Net(String),       // request never reached the server / local problem
     Ambiguous(String), // non-idempotent write may or may not have been applied
+    Redirect(String),  // a redirect to another host was refused; credentials were not sent there
     Auth(String),
     Parse(String),
 }
@@ -16,11 +17,13 @@ pub enum Err {
 impl std::fmt::Display for Err {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Err::Http(403, _) => write!(f, "permission denied (HTTP 403)"),
+            Err::Http(403, b) if b.is_empty() => write!(f, "permission denied (HTTP 403)"),
+            Err::Http(403, b) => write!(f, "permission denied (HTTP 403): {b}"),
             Err::Http(c, b) if b.is_empty() => write!(f, "server error HTTP {c}"),
             Err::Http(c, b) => write!(f, "HTTP {c}: {b}"),
             Err::Net(e) => write!(f, "connection problem: {e}"),
             Err::Ambiguous(e) => write!(f, "no answer ({e}); the write may or may not have been applied"),
+            Err::Redirect(h) => write!(f, "the Server redirected to another host ({h}); refusing to send credentials there"),
             Err::Auth(e) => write!(f, "authentication: {e}"),
             Err::Parse(e) => write!(f, "invalid response: {e}"),
         }
@@ -29,13 +32,23 @@ impl std::fmt::Display for Err {
 
 enum Cred {
     Key(String),
-    Oauth { tokens: Tokens, secret: String },
+    Oauth { tokens: Tokens, secret: String, from: cfg::Source },
 }
 
 pub struct Client {
     pub conn: Conn,
     agent: ureq::Agent,
     cred: RefCell<Cred>,
+}
+
+/// HTTPS only; plain http just for a loopback host with `allow_http`.
+pub fn check_url(conn: &Conn) -> Result<(), String> {
+    let u = url::Url::parse(&conn.url).map_err(|e| format!("bad URL: {e}"))?;
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if u.scheme() != "https" && !(conn.allow_http && local) {
+        return Err("HTTPS required (plain http only allowed for localhost with allow_http)".into());
+    }
+    Ok(())
 }
 
 /// Strips terminal control sequences and bidi overrides from remote text.
@@ -64,19 +77,19 @@ pub fn s(v: &Value) -> String {
 
 impl Client {
     pub fn new(conn: &Conn) -> Result<Client, String> {
-        let u = url::Url::parse(&conn.url).map_err(|e| format!("bad URL: {e}"))?;
-        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
-        if u.scheme() != "https" && !(conn.allow_http && local) {
-            return Err("HTTPS required (plain http only allowed for localhost with allow_http)".into());
-        }
+        check_url(conn)?;
         let cred = if conn.auth == "apikey" {
-            Cred::Key(cfg::secret_get(&conn.name, "api_key").ok_or("no API key stored; edit the connection")?)
+            let (k, _) = cfg::credential(&conn.name, "api_key").ok_or_else(|| {
+                format!("no API key stored; edit the connection, pipe it to --store-secret, or set {}", cfg::env_vars(&conn.name, "api_key")[0])
+            })?;
+            Cred::Key(k)
         } else {
-            let tokens: Tokens = cfg::secret_get(&conn.name, "tokens")
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .ok_or("not logged in; press l in Connections")?;
-            let secret = cfg::secret_get(&conn.name, "client_secret").ok_or("no client secret stored")?;
-            Cred::Oauth { tokens, secret }
+            let (t, from) = cfg::credential(&conn.name, "tokens")
+                .ok_or_else(|| format!("not logged in; run 'auth login' (or press l in Connections), or set {}", cfg::env_vars(&conn.name, "tokens")[0]))?;
+            let tokens = auth::parse_tokens(&t).ok_or_else(|| format!("the stored tokens ({}) are not valid; log in again", from.label()))?;
+            let (secret, _) = cfg::credential(&conn.name, "client_secret")
+                .ok_or_else(|| format!("no client secret stored; set {} or pipe it to --store-secret", cfg::env_vars(&conn.name, "client_secret")[0]))?;
+            Cred::Oauth { tokens, secret, from }
         };
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
@@ -92,9 +105,16 @@ impl Client {
 
     fn refresh(&self) -> Result<(), Err> {
         let mut c = self.cred.borrow_mut();
-        if let Cred::Oauth { tokens, secret } = &mut *c {
-            let n = auth::refresh(&self.conn, secret, tokens).map_err(Err::Auth)?;
-            let _ = cfg::secret_set(&self.conn.name, "tokens", &serde_json::to_string(&n).unwrap_or_default());
+        if let Cred::Oauth { tokens, secret, from } = &mut *c {
+            let n = auth::refresh(&self.conn, secret, tokens).map_err(|e| Err::Auth(format!("{e}; run 'auth login' to log in again")))?;
+            match from {
+                cfg::Source::Keyring => {
+                    let _ = cfg::secret_set(&self.conn.name, "tokens", &serde_json::to_string(&n).unwrap_or_default());
+                }
+                cfg::Source::Env(var) => eprintln!(
+                    "note: the OAuth tokens came from {var} and were refreshed in memory only; they cannot be persisted from the environment, so update {var} (or run 'auth login') before the old refresh token is needed again"
+                ),
+            }
             *tokens = n;
         }
         Ok(())
@@ -117,15 +137,26 @@ impl Client {
     }
 
     fn send(&self, method: &str, url: &str, q: &[(&str, String)], body: Body) -> Result<ureq::Response, Err> {
+        self.send_as(method, url, q, body, "application/json", None)
+    }
+
+    fn send_as(&self, method: &str, url: &str, q: &[(&str, String)], body: Body, accept: &str, timeout: Option<Duration>) -> Result<ureq::Response, Err> {
         for attempt in 0..2 {
             self.fresh()?;
-            let mut r = self.with_auth(self.agent.request(method, url)).set("Accept", "application/json");
+            let mut r = self.with_auth(self.agent.request(method, url)).set("Accept", accept);
+            if let Some(t) = timeout {
+                r = r.timeout(t);
+            }
             for (k, v) in q {
                 r = r.query(k, v);
             }
             let res = match &body {
                 Body::None => r.call(),
                 Body::Json(j) => r.send_json(j.clone()),
+                Body::File(path, len) => match std::fs::File::open(path) {
+                    Ok(f) => r.set("Content-Type", "application/octet-stream").set("Content-Length", &len.to_string()).send(f),
+                    Err(e) => return Err(Err::Net(format!("cannot read {}: {e}", path.display()))),
+                },
             };
             match res {
                 Ok(x) => return Ok(x),
@@ -153,8 +184,14 @@ impl Client {
     pub fn get(&self, path: &str, q: &[(&str, String)]) -> Result<Value, Err> {
         self.json("GET", path, q, Body::None)
     }
+    pub fn post(&self, path: &str, body: Value) -> Result<Value, Err> {
+        self.json("POST", path, &[], Body::Json(body))
+    }
     pub fn put(&self, path: &str, body: Value) -> Result<Value, Err> {
         self.json("PUT", path, &[], Body::Json(body))
+    }
+    pub fn delete(&self, path: &str) -> Result<Value, Err> {
+        self.json("DELETE", path, &[], Body::None)
     }
     /// Only follows URLs on the configured host, so credentials never go elsewhere.
     pub fn download(&self, url: &str, dest: &std::path::Path) -> Result<u64, Err> {
@@ -166,6 +203,60 @@ impl Client {
         let r = self.send("GET", url, &[], Body::None)?;
         let mut f = std::fs::File::create(dest).map_err(|e| Err::Net(e.to_string()))?;
         std::io::copy(&mut r.into_reader(), &mut f).map_err(|e| Err::Net(e.to_string()))
+    }
+
+    /// Streams `path` (on the configured Server) into `out`. Credentials go only to the configured origin: a redirect
+    /// within it is followed (at most 3 hops), a redirect anywhere else is refused before any request is made to it.
+    pub fn stream(&self, path: &str, out: &mut dyn std::io::Write) -> Result<u64, Err> {
+        let origin = url::Url::parse(&self.conn.url).map_err(|e| Err::Net(e.to_string()))?;
+        let mut url = format!("{}{}", self.base(), path);
+        for _ in 0..4 {
+            let r = self.send_as("GET", &url, &[], Body::None, "*/*", Some(TRANSFER))?;
+            if !(300..400).contains(&r.status()) {
+                return std::io::copy(&mut r.into_reader(), out)
+                    .map_err(|e| Err::Net(format!("download interrupted: {e}")));
+            }
+            let loc = r.header("Location").unwrap_or("").to_string();
+            let next = url::Url::parse(&url)
+                .and_then(|u| u.join(&loc))
+                .map_err(|_| {
+                    Err::Net(format!("redirect to an invalid location '{}'", clean(&loc)))
+                })?;
+            let same = next.scheme() == origin.scheme()
+                && next.host_str() == origin.host_str()
+                && next.port_or_known_default() == origin.port_or_known_default();
+            if !same {
+                return Err(Err::Redirect(clean(next.host_str().unwrap_or("?"))));
+            }
+            url = next.to_string();
+        }
+        Err(Err::Net("too many redirects".into()))
+    }
+
+    /// Uploads a file as an anonymous attachment (`POST /uploads.json`) and returns the response (`upload.token`).
+    pub fn upload(
+        &self,
+        filename: &str,
+        content_type: Option<&str>,
+        file: &std::path::Path,
+    ) -> Result<Value, Err> {
+        let len = std::fs::metadata(file)
+            .map_err(|e| Err::Net(format!("cannot read {}: {e}", file.display())))?
+            .len();
+        let mut q = vec![("filename", filename.to_string())];
+        if let Some(c) = content_type {
+            q.push(("content_type", c.to_string()));
+        }
+        let r = self.send_as(
+            "POST",
+            &format!("{}/uploads.json", self.base()),
+            &q,
+            Body::File(file.to_path_buf(), len),
+            "application/json",
+            Some(TRANSFER),
+        )?;
+        let t = r.into_string().map_err(|e| Err::Parse(e.to_string()))?;
+        serde_json::from_str(&t).map_err(|e| Err::Parse(e.to_string()))
     }
 
     /// Paged list: returns (items, total_count). Redmine caps one request at 100 rows, so a taller page is fetched in chunks.
@@ -193,7 +284,12 @@ impl Client {
 enum Body {
     None,
     Json(Value),
+    /// A local file sent as the raw request body (reopened on a retry, never held in memory).
+    File(std::path::PathBuf, u64),
 }
+
+/// Uploads and downloads may run much longer than an API call.
+const TRANSFER: Duration = Duration::from_secs(600);
 
 fn err_text(r: ureq::Response) -> String {
     let t = r.into_string().unwrap_or_default();

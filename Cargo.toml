@@ -3,8 +3,23 @@ name = "herdr-redmine"
 version = "0.1.0"
 edition = "2024"
 
+# `herdr-redmine` is what the Herdr plugin runs (bin/herdr-redmine); `redmine` is the same program under the CLI's own
+# name, installed next to it by `cargo install --path . --root .`.
+[[bin]]
+name = "herdr-redmine"
+path = "src/main.rs"
+
+[[bin]]
+name = "redmine"
+test = false
+path = "src/main.rs"
+
 [dependencies]
 base64 = "0.22"
+clap = { version = "4.6.7", features = ["derive"] }
+jaq-core = "3"
+jaq-json = "2"
+jaq-std = "3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.8"

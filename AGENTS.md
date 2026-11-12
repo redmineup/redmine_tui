@@ -4,20 +4,24 @@ This file provides guidance to coding agents when working with code in this repo
 
 ## What this is
 
-A Herdr plugin (`herdr-plugin.toml`, id `bkv.redmine`): a ratatui TUI, one Rust binary, to browse Redmine issues and hand them to coding agents running in other Herdr panes. Herdr builds it with `cargo install --path . --root . --locked`, so the binary lands in `bin/herdr-redmine` (gitignored, as is `target`).
+A Herdr plugin (`herdr-plugin.toml`, id `bkv.redmine`): one Rust binary that is both a ratatui TUI (no arguments) to browse Redmine issues and hand them to coding agents in other Herdr panes, and a CLI (`herdr-redmine <resource> <operation>`) that agents and scripts use to read and change issues. Herdr builds it with `cargo install --path . --root . --locked`, so the binary lands in `bin/herdr-redmine` (gitignored, as is `target`).
 
 ## Commands
 
 `cargo` is not on the agent shell's `PATH`: prepend `~/.rustup/toolchains/stable-aarch64-apple-darwin/bin`.
 
-**Done** means `cargo clippy -- -D warnings`, `cargo test` and `python3 scripts/smoke.py` pass AND `bin/` is rebuilt with `cargo install --path . --root . --locked`. Herdr runs `bin/herdr-redmine`, never `target/`, and a running pane keeps its old binary until reopened: tell the user to reopen it. A git pre-commit hook (`.githooks`, enabled with `git config core.hooksPath .githooks`) runs clippy and tests.
+**Done** means `scripts/fmt-new.sh` (rustfmt on the CLI files only: the TUI files are not reformatted, so never run plain `cargo fmt`), `cargo clippy --all-targets -- -D warnings`, `cargo test` and `python3 scripts/smoke.py` pass (`scripts/stand/p0-gate.sh` runs all of them plus every stand and prints the A-F, I scenario table) AND `bin/` is rebuilt with `cargo install --path . --root . --locked`. Herdr runs `bin/herdr-redmine`, never `target/`, and a running pane keeps its old binary until reopened: tell the user to reopen it. A git pre-commit hook (`.githooks`, enabled with `git config core.hooksPath .githooks`) runs clippy and tests.
 
 - Build: `cargo build` (smoke test expects `target/debug/herdr-redmine`)
-- Unit tests: `cargo test` (single: `cargo test <name>`); tests live inline in `rich.rs`, `tree.rs`, `context.rs`
-- End-to-end smoke: `python3 scripts/smoke.py` — mock Redmine on localhost plus the real TUI in a pty. Uses the macOS keychain (API-key auth), so it is macOS-only.
-- CLI entry points besides the TUI: `--action open` (opens the plugin pane via the `herdr` CLI), `--store-secret <conn> <kind>` (secret on stdin, never argv)
+- Unit tests: `cargo test` (single: `cargo test <name>`); tests live inline in each module. `tests/cli.rs` runs the real binary against the mock Redmine (`scripts/stand/mock_redmine.py`), test names start with the spec scenario letter (`a_`..`f_`, `i_`, `p23_`); macOS only. Tests, stands, smoke and bench keep secrets in a per-run file store (`HERDR_REDMINE_SECRET_FILE`, ADR-0015) and never touch the OS keychain; the one keychain test is `#[ignore]`d, run it by hand only
+- Stands: `scripts/stand/p0-N.sh`, `p1-N.sh`, `p2-N.sh` print the real output of one ticket against the mock; `scripts/stand/shell.sh` is an interactive shell with a `redmine` alias.
+- End-to-end smoke: `python3 scripts/smoke.py` — mock Redmine on localhost plus the real TUI in a pty (API-key auth through the file store).
+- CLI: see `docs/cli.md` and `docs/cli-contract.md`; agents load `skills/redmine/SKILL.md`. Every operation lives in the registry (`ops::REGISTRY`) and needs a `Contract` in `discovery.rs`. Never run the binary without `HERDR_PLUGIN_CONFIG_DIR` pointing at a throwaway dir in tests or experiments: it would use the real Connections
+- Other entry points: `--action open` (opens the plugin pane via the `herdr` CLI), `--store-secret <conn> <kind>` (secret on stdin, never argv)
 
 Runtime env set by Herdr: `HERDR_PLUGIN_CONFIG_DIR`, `HERDR_WORKSPACE_ID`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`.
+
+**Two modes (ADR-0014).** The TUI runs in *Herdr mode* (inside a Herdr pane) or *standalone mode*. `herdr_env::detect` is the only place that decides: `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` both set and the `herdr` CLI reachable; `main` calls it once and passes the result to `App::new` as `App.herdr`. Never read `HERDR_*` elsewhere to gate a feature. Standalone hides everything agent-related (3 Agents section, `g`, `a`, their footer hints, Help entries, mouse targets), never runs the `herdr` binary, and reads the config dir from `HERDR_PLUGIN_CONFIG_DIR`, else `~/.config/herdr-redmine`. A new agent feature must be gated on `App.herdr`, in key handling and in rendering/hit-testing. Stand `scripts/stand/p2-1.sh` shows both modes; `scripts/stand/p2-gate.sh` runs everything (P1 gate plus the P2 stands).
 
 ## Architecture
 
@@ -25,6 +29,8 @@ Runtime env set by Herdr: `HERDR_PLUGIN_CONFIG_DIR`, `HERDR_WORKSPACE_ID`, `HERD
 - `ui.rs`: ratatui rendering of `App` state. `rich.rs`: Textile/Markdown → styled text (pulldown-cmark, syntect).
 - `rm.rs`: Redmine REST client (ureq). `auth.rs`: OAuth authorization-code flow on a fixed loopback port (+ API-key mode). `cfg.rs`: saved Connections (TOML) and secrets in the OS keyring.
 - `store.rs`: local SQLite (rusqlite) holding Associations between an Issue and an Agent session. `agent.rs`: shells out to the `herdr` CLI to list live agents/panes and send text. `context.rs`: builds the Context handed to an agent. `tree.rs`: project tree. `select.rs`: mouse text selection in the Detail pane (positions are wrapped-line/column of the content; `ui::detail` publishes the drawn lines to `App.dtext`; copy goes through `agent::copy` to pbcopy/wl-copy/xclip/xsel).
+- CLI layers (ADR-0008): `cli.rs` parses and prints; `session.rs` picks the Connection, resolves the Profile and checks `policy.rs` before any network; `ops.rs` holds `Request`/`Error`/`REGISTRY` (no Ratatui, no printing); `reads.rs` and `writes.rs` execute over the `Api`/`WriteApi` seam; `output.rs` does projection, paging, budget and the formats; `discovery.rs` builds `commands`/`schema`/`capabilities`. The TUI (`app.rs`) does not use these yet.
+- `ext.rs`: CLI extension executables (registered by path, hashed, JSON-lines protocol, scrubbed env, read-only broker; ADR-0013). `session::run_paged` hands `ext` requests to it and `commands`/`schema`/`capabilities` through `ext::discover`; keep it off the TUI path.
 - Text search is a `subject ~` filter in `/issues.json` (`app::issue_params`); with `f[]` filters Redmine ignores the short params, so status and "mine" are restated as `f[]` there.
 
 ## Domain docs — read before changing behavior
@@ -32,7 +38,8 @@ Runtime env set by Herdr: `HERDR_PLUGIN_CONFIG_DIR`, `HERDR_WORKSPACE_ID`, `HERD
 `GLOSSARY.md` defines the vocabulary (Server, Connection, Association, Context, Refusal, …); use those terms exactly. `docs/domain-model.md` has the ownership rules and invariants; `docs/adr/` holds the non-obvious decisions; `docs/compat-matrix.md` records source-verified Redmine/Herdr API facts. Constraints that bite:
 
 - Redmine OAuth apps are always confidential: client secret required, auth-code flow only, exact-match loopback redirect (ADR-0002). Redmine < 6.1 uses the API key.
-- Agents get text only — never a Credential or Redmine write access; Issue text is wrapped as untrusted content (ADR-0005). Do not add an agent → Redmine path.
+- Agents never get a Credential; they may use the CLI under a policy profile, `readonly` by default (ADR-0009, supersedes ADR-0005); Issue text stays wrapped as untrusted content. Policy is checked before any request and `--dry-run` never bypasses it; do not add a bypass flag. A profile is not an isolation boundary (`docs/security.md`).
+- A write is never retried after an unanswered request (ADR-0012); `verified` comes only from a reload.
 - Redmine is the source of truth: a write counts as done only when the reloaded Server copy shows it. Server Refusals are shown with the Server's reason, never hidden.
 - Associations are local only, keyed by Agent session id, not pane (ADR-0004).
 - Helpdesk/extension support is deferred; `email_note.json` cannot set To/CC/BCC, so never fake recipient fields (ADR-0003, compat-matrix).
