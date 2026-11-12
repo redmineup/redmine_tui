@@ -3,58 +3,20 @@
 import json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-LOG, GETS, RAW = [], [], []
-TOTAL = 300
-def issue(i, subj, status, desc):
-    return {"id": i, "subject": subj, "description": desc, "created_on": "2026-01-01T10:00:00Z", "updated_on": f"2026-01-{(i % 28) + 1:02d}T10:00:00Z",
-            "project": {"id": 1, "name": "Alpha"}, "tracker": {"name": "Bug"}, "status": {"id": 1 if status == "New" else 2, "name": status}, "priority": {"name": "Normal"},
-            "author": {"name": "Cust"}, "assigned_to": {"name": "Me"}, "attachments": [], "allowed_statuses": [{"id": 2, "name": "In Progress"}],
-            "custom_fields": [{"id": 1, "name": "Customer ref", "value": "ACME-42"}],
-            "journals": [{"id": 10 * i, "created_on": "2026-01-01T11:00:00Z", "user": {"name": "Agent"}, "notes": "Hi, we are on it", "details": []},
-                         {"id": 10 * i + 1, "created_on": "2026-01-01T12:00:00Z", "user": {"name": "Agent"}, "notes": "", "details": [{"property": "attr", "name": "status_id", "old_value": "1", "new_value": "2"}]},
-                         {"id": 10 * i + 2, "created_on": "2026-01-01T13:00:00Z", "user": {"name": "Agent"}, "notes": "second note about #3", "details": []}]}
-ISSUES = {1: issue(1, "Printer on fire", "New", "h2. Steps\n\n* one *bold*\n\nsee #2 and #3\n\n<pre><code class=\"ruby\">puts 1\n</code></pre>\n\nbad \x1b[31mred"),
-          2: issue(2, "Plain bug", "In Progress", "# Plain heading\n\n```ruby\nputs 2\n```\n\n| name | value |\n|---|---|\n| aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb |"),
-          3: issue(3, "Another one", "New", "third")}
-ISSUES[1]["relations"] = [{"id": 1, "issue_id": 1, "issue_to_id": 3, "relation_type": "relates"}]
-ISSUES[1]["children"] = [{"id": 2, "subject": "Child bug"}]
-def listed(offset, limit):
-    out = []
-    for n in range(offset + 1, min(offset + limit, TOTAL) + 1):
-        out.append(ISSUES.get(n) or issue(n, f"Issue {n}", "New", "x"))
-    return out
-PROJECTS = [{"id": 1, "name": "Alpha", "identifier": "alpha"}, {"id": 2, "name": "Beta", "identifier": "beta", "parent": {"id": 1}}, {"id": 3, "name": "Gamma", "identifier": "gamma"}]
-
-class H(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def send(self, code, obj=None):
-        b = json.dumps(obj).encode() if obj is not None else b""
-        self.send_response(code); self.send_header("Content-Length", str(len(b))); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
-    def do_GET(self):
-        u = urllib.parse.urlparse(self.path); p = u.path; q = dict(urllib.parse.parse_qsl(u.query)); GETS.append((p, q)); RAW.append((p, u.query))
-        if self.headers.get("X-Redmine-API-Key") != "k3y": return self.send(401, {})
-        if p == "/users/current.json": return self.send(200, {"user": {"firstname": "Mock", "lastname": "User"}})
-        if p == "/issue_statuses.json": return self.send(200, {"issue_statuses": [{"id": 1, "name": "New"}, {"id": 2, "name": "In Progress"}]})
-        if p == "/enumerations/issue_priorities.json": return self.send(200, {"issue_priorities": [{"id": 5, "name": "Normal"}]})
-        if p == "/issues.json": return self.send(200, {"issues": listed(int(q.get("offset", 0)), int(q.get("limit", 25))), "total_count": TOTAL})
-        if p == "/projects.json": return self.send(200, {"projects": PROJECTS, "total_count": 3})
-        if p == "/queries.json": return self.send(200, {"queries": [{"id": 7, "name": "My bugs", "is_public": True}], "total_count": 1})
-        m = re.match(r"/issues/(\d+)\.json", p)
-        if m and int(m[1]) == 3: return self.send(403, {})  # revoked access: must be shown
-        if m and int(m[1]) in ISSUES: return self.send(200, {"issue": ISSUES[int(m[1])]})
-        self.send(404, {})
-    def body(self): return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-    def do_PUT(self): LOG.append(("PUT", self.path, self.body())); self.send(204)
-
-srv = HTTPServer(("127.0.0.1", 0), H); port = srv.server_address[1]
-threading.Thread(target=srv.serve_forever, daemon=True).start()
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "stand"))
+from mock_redmine import LOG, GETS, RAW, ISSUES, start
+srv, port = start()
 cfgdir = tempfile.mkdtemp()
 open(f"{cfgdir}/config.toml", "w").write(f'active = "smoke"\npage_size = 25\n[[connection]]\nname = "smoke"\nurl = "http://127.0.0.1:{port}"\nauth = "apikey"\nallow_http = true\n')
 exe = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "debug", "herdr-redmine"))
+os.environ["HERDR_REDMINE_SECRET_FILE"] = f"{cfgdir}/secrets.json"  # file store: the OS keychain is never touched (ADR-0015)
 subprocess.run([exe, "--store-secret", "smoke", "api_key"], input=b"k3y", check=True, env=dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir))
 fakebin = tempfile.mkdtemp(); clip = f"{fakebin}/clip.txt"
 open(f"{fakebin}/pbcopy", "w").write(f"#!/bin/sh\ncat > {clip}\n"); os.chmod(f"{fakebin}/pbcopy", 0o755)
-env = dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir, TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
+herdr_calls = f"{fakebin}/herdr_calls.txt"
+open(f"{fakebin}/herdr", "w").write(f"#!/bin/sh\necho \"$@\" >> {herdr_calls}\necho '{{}}'\n"); os.chmod(f"{fakebin}/herdr", 0o755)
+# Herdr mode: the env Herdr sets in a pane plus a reachable herdr CLI (stub)
+env = dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir, HERDR_PANE_ID="p1", HERDR_WORKSPACE_ID="w1", HERDR_BIN_PATH=f"{fakebin}/herdr", TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
 pid, fd = pty.fork()
 if pid == 0:
     os.execve(exe, [exe], env)
@@ -126,6 +88,7 @@ check("Status" not in screen()[3] and "Updated" not in screen()[3], "beside the 
 send("e", 0.8); check("Status" in screen()[3] and "Updated" in screen()[3], "issue not visible (compact): list shows fields"); send("e", 0.8)
 # Tab swaps panes, 1/2/3 pick sections
 send("\t"); check(seen("prev/next") and seen("back"), "Tab focuses the issue pane")
+check(seen("3Agents") and seen("1-3section") and seen("agent"), "Herdr mode: Agents tab and agent hints shown")
 send("2", 0.8); check(seen("Hi,weareonit") and seen("secondnote") and not seen("status_id") and "────" in "".join(screen()), "Conversation: notes only, separated by rules")
 send("1", 0.8); check(seen("Steps"), "1 = Overview")
 # links
@@ -195,7 +158,47 @@ send("s"); send("\r", 1.0); check(any(b.get("issue", {}).get("status_id") == 2 f
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 130, 140, 0, 0)); ROWS = 130; pump(4.0)
 reqs = [q for p, q in GETS if p == "/issues.json"]
 send("Q", 0.5)
-subprocess.run(["security", "delete-generic-password", "-s", "herdr-redmine", "-a", "smoke:api_key"], capture_output=True)
+# standalone mode: no pane/workspace env; the herdr stub on PATH must never be called
+os.waitpid(pid, 0)
+env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") or k == "HERDR_REDMINE_SECRET_FILE"}
+env.update(HERDR_PLUGIN_CONFIG_DIR=cfgdir, TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
+os.remove(herdr_calls) if os.path.exists(herdr_calls) else None
+out = b""
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(exe, [exe], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0)); ROWS = 40
+t0 = time.time()
+while time.time() - t0 < 20 and not seen("Printer on fire"): pump(0.3)
+check(seen("Printer on fire") and seen("Plain bug"), "standalone: issue list")
+check(not seen("Agent") and not seen("pane"), "standalone: no agent text or pane error banner")
+send("\r", 1.0)
+bar = re.sub(r"\s+", "", screen()[ROWS - 1])
+check(seen("1Overview") and seen("2Conversation") and not seen("3Agents") and not seen("Agents"), "standalone: no Agents tab")
+check("1-2section" in bar and "agent" not in bar and "1-3section" not in bar, "standalone: footer without agent hints")
+send("3", 0.6); send("a", 0.6); send("g", 0.6)
+check(not seen("Workwithagent") and not seen("Agentsessions") and not seen("Noagentsessions"), "standalone: 3, a and g do nothing")
+send("2", 0.8); check(seen("Hi,weareonit"), "standalone: Conversation section still works")
+send("?", 0.8); check(seen("Help") and not seen("agent") and not seen("AGENTS"), "standalone: help without agent entries"); send("x", 0.5)
+send("c", 0.8); check(seen("Noteon#1"), "standalone: editing still works"); send("\x1b", 0.5)
+check(not os.path.exists(herdr_calls), "standalone: the herdr binary is never run")
+send("\x1b", 0.4); send("Q", 0.5)
+# standalone without HERDR_PLUGIN_CONFIG_DIR: the Connections come from $HOME/.config/herdr-redmine (no herdr lookup)
+os.waitpid(pid, 0)
+home = tempfile.mkdtemp(); os.makedirs(f"{home}/.config/herdr-redmine")
+open(f"{home}/.config/herdr-redmine/config.toml", "w").write(open(f"{cfgdir}/config.toml").read())
+env.pop("HERDR_PLUGIN_CONFIG_DIR"); env["HOME"] = home
+out = b""
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(exe, [exe], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0)); ROWS = 40
+t0 = time.time()
+while time.time() - t0 < 20 and not seen("Printer on fire"): pump(0.3)
+# the secret store is a file (not the per-HOME keychain), so reaching the issue list proves the Connection came from $HOME/.config/herdr-redmine
+check(seen("Printer on fire") and not seen("Agent"), "standalone: config fallback is $HOME/.config/herdr-redmine")
+check(not os.path.exists(herdr_calls), "standalone: the herdr binary is still never run")
+send("Q", 0.5)
 if os.environ.get("DBG"):
     for m, sn in list(snaps.items())[:int(os.environ.get("DBG"))]: print("=== FAIL:", m); print(sn[:2500])
 print("FAIL: " + "; ".join(fails) if fails else "smoke OK"); sys.exit(1 if fails else 0)

@@ -1,0 +1,5 @@
+# One operations layer, thin adapters
+
+Every Redmine action the CLI offers is a typed operation in `ops.rs` (`Request`, `Error`, the `REGISTRY` of `Spec`s) executed by `reads.rs` / `writes.rs` over a small `Api` seam; `session.rs` resolves the Connection and Profile, `output.rs` presents, `cli.rs` only parses and prints. `ops.rs` knows neither Ratatui nor stdout, and a test fails if it imports either. The alternative was to shell out to the CLI from the TUI or to let each adapter build REST calls; both duplicate the Refusal, verification and name-resolution rules, which is exactly where the two would drift.
+
+Consequences: a new adapter (the TUI, a future MCP server) calls `session::run_paged`, and gets policy, verification and error codes for free. Today only the CLI uses the layer: the TUI (`app.rs`) still talks to `rm.rs` directly and has not been moved over. Every registered operation must also have a `Contract` in `discovery.rs`, so `commands`, `schema` and `capabilities` cannot lag behind the code (enforced by a test).

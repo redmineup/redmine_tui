@@ -1,0 +1,5 @@
+# Policy profiles gate every operation before the network
+
+Each operation declares one permission (`issues.read`, `issues.write`, `issues.delete`, ...). A **Profile** is a fixed set of permissions: `readonly` (default), `developer` (+ issue, note, relation, time writes, no delete), `operator` (+ delete, project/wiki/attachment writes, `connection use`), `full`. The profile is `--profile`, else `HERDR_REDMINE_PROFILE`, else `readonly`. `session::run_paged` checks it before a Connection is even opened, so a denied write sends no request, and `--dry-run` does not bypass it. Unknown permissions are denied for every profile, `full` included. Effective rights are the Redmine user's rights intersected with the profile; `full` never exceeds the Server.
+
+Rejected: a `--yes` confirmation flag (it would be an in-band switch the Agent can flip itself) and per-command allow lists in config (more to get wrong, same trust problem). The profile is deliberately not a security boundary: whoever can choose flags or edit config can choose `full`. That limit is accepted and documented rather than hidden behind a false sense of safety; see [docs/security.md](../security.md).

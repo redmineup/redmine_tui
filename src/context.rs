@@ -87,9 +87,52 @@ pub fn ctx_items(issue: &Value, notes: &[Note], recent: usize, att_dir: &str) ->
 }
 
 pub fn redact(t: &str) -> String {
-    let e = Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap();
-    let p = Regex::new(r"\+?\d[\d\s().\-]{7,}\d").unwrap();
-    p.replace_all(&e.replace_all(t, "[email]"), "[phone]").to_string()
+    static RE: std::sync::OnceLock<[Regex; 3]> = std::sync::OnceLock::new();
+    let [e, p, d] = RE.get_or_init(|| {
+        [
+            Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap(),
+            Regex::new(r"\+?\d[\d\s().\-]{7,}\d").unwrap(),
+            Regex::new(r"^\d{4}-\d{2}-\d{2}").unwrap(),
+        ]
+    });
+    phones(p, d, &e.replace_all(t, "[email]"))
+}
+
+/// A date such as 2026-02-08 looks like a phone number but is not one: keep a leading date, redact what follows it.
+fn phones(p: &Regex, d: &Regex, t: &str) -> String {
+    p.replace_all(t, |c: &regex::Captures| {
+        if d.is_match(&c[0]) {
+            let (date, rest) = c[0].split_at(10);
+            format!("{date}{}", phones(p, d, rest))
+        } else {
+            "[phone]".to_string()
+        }
+    })
+    .to_string()
+}
+
+/// Issue text must not be able to close (or reopen) the `<redmine-data>` wrapper it sits in.
+pub fn neutralize(t: &str) -> String {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)<(/?)redmine-data").unwrap()).replace_all(t, "<\\${1}redmine-data").to_string()
+}
+
+/// Status line after the Context was copied: issue, size, the sections left out and any truncation.
+pub fn copy_status(id: i64, text: &str, items: &[CtxItem]) -> String {
+    let mut off: Vec<&str> = vec![];
+    for i in items.iter().filter(|i| !i.on) {
+        if !off.contains(&i.group) {
+            off.push(i.group);
+        }
+    }
+    let mut m = format!("Copied #{id} context ({} characters)", text.chars().count());
+    if !off.is_empty() {
+        m.push_str(&format!("; left out: {}", off.join(", ")));
+    }
+    if text.contains("(Context truncated by size budget") {
+        m.push_str("; truncated by the size budget");
+    }
+    m
 }
 
 pub fn render(conn: &str, id: i64, subject: &str, items: &[CtxItem], redact_on: bool, budget: usize) -> String {
@@ -107,6 +150,7 @@ pub fn render(conn: &str, id: i64, subject: &str, items: &[CtxItem], redact_on: 
         if redact_on {
             t = redact(&t);
         }
+        let t = neutralize(&t);
         let n = t.chars().count();
         if cut > 0 || n > left {
             if cut == 0 && left > 80 {
@@ -135,6 +179,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn copy_status_names_issue_size_and_what_was_left_out() {
+        let mk = |g, on| CtxItem { group: g, label: "l".into(), text: "t".into(), on, attach: None };
+        let items = vec![mk("Description", true), mk("Related issues", false), mk("Attachments", false), mk("Attachments", false)];
+        let text = render("c", 7, "s", &items, false, 10_000);
+        let msg = copy_status(7, &text, &items);
+        assert_eq!(msg, format!("Copied #7 context ({} characters); left out: Related issues, Attachments", text.chars().count()));
+        let all = vec![mk("Description", true)];
+        assert!(!copy_status(7, "x", &all).contains("left out"));
+        let long = vec![CtxItem { text: "x".repeat(500), ..mk("G", true) }];
+        assert!(copy_status(7, &render("c", 7, "s", &long, false, 100), &long).ends_with("truncated by the size budget"));
+    }
+
+    #[test]
     fn notes_only_in_order_and_relations_point_the_right_way() {
         let issue = json!({"id": 5, "journals": [
             {"id": 2, "created_on": "2026-01-02", "user": {"name": "B"}, "notes": "second", "details": []},
@@ -144,6 +201,20 @@ mod tests {
         assert_eq!(n.iter().map(|x| x.body.as_str()).collect::<Vec<_>>(), vec!["first", "second"]); // history-only journal dropped
         assert_eq!(other_end(&json!({"issue_id": 5, "issue_to_id": 9}), 5), 9);
         assert_eq!(other_end(&json!({"issue_id": 9, "issue_to_id": 5}), 5), 9);
+    }
+
+    #[test]
+    fn dates_are_not_phone_numbers() {
+        assert_eq!(
+            redact("on 2026-02-08T10:00 call +1 (555) 123-4567"),
+            "on 2026-02-08T10:00 call [phone]"
+        );
+    }
+
+    #[test]
+    fn a_phone_number_after_a_date_is_still_redacted() {
+        assert_eq!(redact("2026-02-08 555 123 4567"), "2026-02-08 [phone]");
+        assert_eq!(redact("2026-02-08 12:30 on 2026-02-09"), "2026-02-08 12:30 on 2026-02-09");
     }
 
     #[test]

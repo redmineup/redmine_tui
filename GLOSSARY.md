@@ -12,7 +12,7 @@ _Avoid_: instance, host, backend
 
 **Connection**:
 The saved setup for one Server and the way the user signs in to it; exactly one is the **Active connection** at a time, and every list, search and action runs against it.
-_Avoid_: account, profile, site
+_Avoid_: account, site (and Profile, which is a policy)
 
 **Auth mode**:
 How a Connection signs in: **OAuth** (Redmine 6.1+) or **API key** (older Redmine).
@@ -27,11 +27,11 @@ A Redmine permission name that an OAuth application may use on the user's behalf
 _Avoid_: role, access level
 
 **Credential**:
-Any secret that proves identity to a Server (API key, client secret, access/refresh token); kept only in the operating system's credential store and never shown to an Agent.
+Any secret that proves identity to a Server (API key, client secret, access/refresh token); read from a per-Connection environment variable first, else kept in the operating system's credential store (or the opt-in `HERDR_REDMINE_SECRET_FILE` store on a host without one), and never shown to an Agent (ADR-0015).
 _Avoid_: password, token (when meaning all of them)
 
 **Login**:
-The act of obtaining a Credential for a Connection; **Logout** removes it while keeping the Connection.
+The act of obtaining a Credential for a Connection (in the TUI, or `auth login` from the CLI); **Logout** removes it while keeping the Connection.
 _Avoid_: session, authenticate
 
 **Refusal**:
@@ -65,7 +65,7 @@ One dated entry in an Issue's history: an optional **Note** plus the **Changes**
 _Avoid_: comment, history entry, log
 
 **Note**:
-Free text written in a Journal; shown as-is (never marked private by us), with the Server's private flag displayed when set.
+Free text written in a Journal; shown as-is, with the Server's private flag displayed when set. Private only when the caller explicitly asks for it.
 _Avoid_: comment, message
 
 **Change**:
@@ -99,6 +99,14 @@ _Avoid_: save, update, submit
 **Ambiguous write**:
 A Write that got no answer, so it may or may not have been applied; never retried automatically.
 _Avoid_: timeout, failed write
+
+**Verified**:
+The state of a Write whose effect the reloaded Server copy shows; otherwise it is reported as not verified, with the fields that differ, or as unknown when the reload failed.
+_Avoid_: succeeded, saved
+
+**Dry run**:
+A preview of the request a Write would send, with nothing sent and no guarantee the Server will behave the same later.
+_Avoid_: simulation, test run
 
 **Draft**:
 Unsent Note text kept after cancelling or after a failed or ambiguous Write.
@@ -194,6 +202,10 @@ _Avoid_: markup, syntax
 The terminal workspace manager this program runs inside as a plugin.
 _Avoid_: multiplexer
 
+**Herdr mode** / **Standalone mode**:
+The TUI is in Herdr mode when it runs in a Herdr pane (pane and workspace env set and the `herdr` CLI reachable), otherwise in Standalone mode, where it is a plain Redmine client with no Agents, Associations or Context handoff; the mode is decided once at startup.
+_Avoid_: headless, plain mode
+
 **Workspace**:
 A Herdr workspace; every Association and every new Agent session belongs to exactly one.
 _Avoid_: project, tab
@@ -226,9 +238,16 @@ _Avoid_: handoff, delegate, assign to AI
 The text an Agent receives about an Issue, assembled from selectable **Context items** and shown in full before it is sent.
 _Avoid_: prompt, payload, brief
 
+**Copy Context**:
+The `Y` key: the Context of the selected Issue (in the Context preview, exactly the text shown) put on the system clipboard instead of sent to an Agent; same build path, budget, redaction and untrusted wrapper; available in Herdr and Standalone mode.
+
 **Context item**:
 One selectable piece of Context: the description, a single Note, metadata, related issues or an attachment.
 _Avoid_: section (a Section is a Detail pane view), chunk
+
+**Context preset**:
+A named choice of Context items for the CLI's `context issue` (`minimal`, `coding`, `review`, `full`), with a default count of newest Notes; the CLI builds the same Context deterministically, without selection by a human, and reports what it left out.
+_Avoid_: profile (a Profile is a Policy profile), template
 
 **Redaction**:
 Replacing email addresses and phone numbers in the Context with placeholders.
@@ -241,6 +260,48 @@ _Avoid_: limit, quota
 **Untrusted content**:
 Any text that did not come from the user — Notes, descriptions, attachments — handed to an Agent strictly as data, with no authority to grant permissions or give commands.
 _Avoid_: input, user content
+
+### CLI
+
+**CLI**:
+The command-line entry to the same Connections that the TUI uses, for Agents and scripts; it never needs Herdr.
+_Avoid_: API, tool
+
+**Operation**:
+One named, typed action the CLI offers (for example `issue.update`), with declared inputs, output, required permission and whether it is destructive.
+_Avoid_: command (a command is how it is typed), endpoint
+
+**Profile**:
+A named set of permissions that limits what the CLI may do on a Connection: **readonly** (default), **developer**, **operator**, **full**. It narrows the Server's own rights and never widens them.
+_Avoid_: role, mode, connection profile
+
+**Permission**:
+One local right an Operation requires, such as reading issues or deleting them; unknown ones are denied by every Profile.
+_Avoid_: scope (that is an OAuth term), privilege
+
+**Policy denial**:
+The CLI refusing an Operation because the Profile lacks its Permission; decided locally before any request, unlike a Refusal, which comes from the Server.
+_Avoid_: access denied, 403
+
+**Membership**:
+A user or group taking part in a Server project with one or more **Member roles**; the CLI addresses it by its own id (not the user's id). Roles a user inherits from a group are shown as inherited and cannot be removed from the user's own Membership.
+_Avoid_: member record, assignment
+
+**Member role**:
+A Redmine role (Manager, Developer, ...) given to a Membership; it decides what that member may do on the Server. Unrelated to a Profile, which limits the CLI.
+_Avoid_: role (alone, it is ambiguous with Profile and Scope), permission
+
+**Delta**:
+What an Issue's journals show as changed after a cursor (a timestamp, inclusive, or a journal id, exclusive); only what Redmine shows the caller, so it is not a complete change log (deleted Issues, hidden private notes and unjournaled edits are invisible).
+_Avoid_: sync, changelog, change feed
+
+**Batch**:
+Several read Operations run in one CLI call, each with its own result in input order; read-only, not atomic, partial failure is exit 11.
+_Avoid_: bulk (bulk implies writes), transaction
+
+**Extension executable**:
+An external program the operator registered by absolute path (`ext register`), whose declared commands (`<name>.<op>`, permission `<name>.<perm>`) join `commands` and `schema` and run through `ext run` under a **Profile**, with no **Credential** and a scrubbed environment. It speaks the line-based JSON protocol of ADR-0013 and may ask the host for Redmine reads (the **request broker**), never writes. Not a Redmine **Extension**.
+_Avoid_: plugin, extension (alone: that is a RedmineUP plugin on the Server), add-on
 
 ### Deferred (decided, not built)
 

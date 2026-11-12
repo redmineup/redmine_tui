@@ -182,14 +182,33 @@ fn chips(f: &mut Frame, app: &App, a: Rect) {
 
 // ---------- bottom bar ----------
 
-fn bottom_bar(f: &mut Frame, app: &App, a: Rect) {
-    f.render_widget(Block::new().style(Style::default().bg(BAR)), a);
-    let hints: Vec<(&str, &str, KeyCode)> = match app.view {
+fn bar_hints(view: View, herdr: bool) -> Vec<(&'static str, &'static str, KeyCode)> {
+    let mut h: Vec<(&'static str, &'static str, KeyCode)> = match view {
         View::Conns => vec![("Enter", "connect", KeyCode::Enter), ("n", "new", KeyCode::Char('n')), ("l", "login", KeyCode::Char('l')), ("x", "logout", KeyCode::Char('x')), ("D", "delete", KeyCode::Char('D')), ("Esc", "back", KeyCode::Esc), ("?", "help", KeyCode::Char('?'))],
-        View::Issues => vec![("Tab", "issue", KeyCode::Tab), ("←→", "page", KeyCode::Right), ("/", "search", KeyCode::Char('/')), ("q", "query", KeyCode::Char('q')), ("P", "project", KeyCode::Char('P')), ("f", "status", KeyCode::Char('f')), ("s", "sort", KeyCode::Char('s')), ("G", "group", KeyCode::Char('G')), ("x", "reset", KeyCode::Char('x')), ("?", "help", KeyCode::Char('?'))],
-        View::Detail => vec![("Tab", "list", KeyCode::Tab), ("1-3", "section", KeyCode::Char('1')), ("←→", "prev/next", KeyCode::Right), ("n", "link", KeyCode::Char('n')), ("b", "back", KeyCode::Char('b')), ("c", "note", KeyCode::Char('c')), ("s", "status", KeyCode::Char('s')), ("p", "priority", KeyCode::Char('p')), ("u", "assignee", KeyCode::Char('u')), ("a", "agent", KeyCode::Char('a')), ("d", "download", KeyCode::Char('d')), ("?", "help", KeyCode::Char('?'))],
+        View::Issues => vec![("Tab", "issue", KeyCode::Tab), ("←→", "page", KeyCode::Right), ("/", "search", KeyCode::Char('/')), ("q", "query", KeyCode::Char('q')), ("P", "project", KeyCode::Char('P')), ("f", "status", KeyCode::Char('f')), ("s", "sort", KeyCode::Char('s')), ("G", "group", KeyCode::Char('G')), ("x", "reset", KeyCode::Char('x')), ("Y", "copy", KeyCode::Char('Y')), ("?", "help", KeyCode::Char('?'))],
+        View::Detail => vec![("Tab", "list", KeyCode::Tab), ("1-3", "section", KeyCode::Char('1')), ("←→", "prev/next", KeyCode::Right), ("n", "link", KeyCode::Char('n')), ("b", "back", KeyCode::Char('b')), ("c", "note", KeyCode::Char('c')), ("s", "status", KeyCode::Char('s')), ("p", "priority", KeyCode::Char('p')), ("u", "assignee", KeyCode::Char('u')), ("a", "agent", KeyCode::Char('a')), ("Y", "copy", KeyCode::Char('Y')), ("d", "download", KeyCode::Char('d')), ("?", "help", KeyCode::Char('?'))],
         View::Agents => vec![("Enter", "open issue", KeyCode::Enter), ("f", "focus", KeyCode::Char('f')), ("l", "relink", KeyCode::Char('l')), ("p", "primary", KeyCode::Char('p')), ("d", "unlink", KeyCode::Char('d')), ("Esc", "back", KeyCode::Esc)],
     };
+    if !herdr {
+        h.retain(|x| x.0 != "a" || view != View::Detail);
+        for x in h.iter_mut().filter(|x| x.0 == "1-3") {
+            x.0 = "1-2";
+        }
+    }
+    h
+}
+
+fn detail_tabs(herdr: bool, notes: usize) -> Vec<String> {
+    let mut t = vec!["1 Overview".to_string(), format!("2 Conversation ({notes})")];
+    if herdr {
+        t.push("3 Agents".into());
+    }
+    t
+}
+
+fn bottom_bar(f: &mut Frame, app: &App, a: Rect) {
+    f.render_widget(Block::new().style(Style::default().bg(BAR)), a);
+    let hints = bar_hints(app.view.clone(), app.herdr);
     // right side: pagination
     let mut right: Vec<Span> = vec![];
     let mut rw = 0u16;
@@ -471,7 +490,7 @@ fn detail(f: &mut Frame, a: Rect, app: &App) {
     let focused = app.view == View::Detail;
     let i = &d.issue;
     let [th, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(a);
-    let tabs = ["1 Overview".to_string(), format!("2 Conversation ({})", d.notes.len()), "3 Agents".to_string()];
+    let tabs = detail_tabs(app.herdr, d.notes.len());
     let mut tl: Vec<Span> = vec![Span::raw(" ")];
     let mut x = th.x + 1;
     for (n, t) in tabs.iter().enumerate() {
@@ -631,15 +650,7 @@ fn modal(f: &mut Frame, app: &App) {
         Modal::Help => {
             let r = centered(full, 100, 31);
             f.render_widget(Clear, r);
-            let t = "MOUSE   click rows, headers (sort), chips (open / ✕ clear), section tabs, #123 links, bar hints, ‹ › pages · double-click opens · wheel scrolls\n        drag the border between the panes to resize · drag in the issue pane selects and copies (double click word, triple click line)\n\
-GLOBAL  ? help · Q quit · C connections · g agent sessions · e compact/expanded · F text format (auto/textile/markdown) · < > resize panes\n\
-LIST    j/k move · Enter open (or fold a group) · Tab to the issue pane · 1/2/3 section · ←/→ previous/next page\n        / search · q saved query · P project tree · f status · m mine/anyone · s sort · G group · z fold all groups\n        x reset ALL filters · Esc clears search · n/] next page · N/[ previous page · r refresh · o browser\n\
-ISSUE   Tab back to the list · 1 Overview · 2 Conversation · 3 Agents · ←/→ previous/next issue · j/k PgUp/PgDn scroll\n        n/N select next/previous #123 link · Enter or click opens it · b or Backspace goes back · Esc leaves the trail\n        c note · s status · p priority · u assignee · d download attachment · a work with agent · r refresh · o browser\n\
-TREE    j/k move · Right/Left expand/collapse · Space toggle · * expand/collapse all · / filter · Enter pick · a all projects\n\
-PICKER  j/k move · / filter · Enter choose · Esc cancel\n\
-EDITOR  type · Enter newline · Ctrl-S save · Esc close (draft kept)\n\
-CONTEXT j/k move · Space include/exclude · x redact · m raise budget · Enter send · A associate only · PgUp/PgDn scroll\n\
-AGENTS  f focus pane · l relink · p primary · d unlink · Enter open issue\n\nAny key closes.";
+            let t = help_text(app.herdr);
             f.render_widget(Paragraph::new(t).wrap(Wrap { trim: false }).block(Block::bordered().title(" Help ")), r);
         }
         Modal::Wait(t) => {
@@ -737,7 +748,7 @@ AGENTS  f focus pane · l relink · p primary · d unlink · Enter open issue\n\
                 Target::New(k) => format!("new {k} session"),
                 Target::Existing(l) => format!("existing {}", l.pane),
             };
-            let block = Block::bordered().border_style(focus_border(true)).title(format!(" Context → {tgt} · Space toggle · x redact:{} · m budget:{} · Enter send · A associate only · Esc ", if c.redact { "ON" } else { "off" }, c.budget));
+            let block = Block::bordered().border_style(focus_border(true)).title(format!(" Context → {tgt} · Space toggle · x redact:{} · m budget:{} · Enter send · A associate only · Y copy · Esc ", if c.redact { "ON" } else { "off" }, c.budget));
             let inner = block.inner(top);
             f.render_widget(block, top);
             let h = inner.height as usize;
@@ -751,5 +762,73 @@ AGENTS  f focus pane · l relink · p primary · d unlink · Enter open issue\n\
             let text = crate::context::render(&app.cfg.active, id, &subject, &c.items, c.redact, c.budget);
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).scroll((c.scroll, 0)).block(Block::bordered().title(" Exactly what the agent will receive (PgUp/PgDn) ")), bot);
         }
+    }
+}
+
+const HELP: &str = "MOUSE   click rows, headers (sort), chips (open / ✕ clear), section tabs, #123 links, bar hints, ‹ › pages · double-click opens · wheel scrolls\n        drag the border between the panes to resize · drag in the issue pane selects and copies (double click word, triple click line)\n\
+GLOBAL  ? help · Q quit · C connections · g agent sessions · e compact/expanded · F text format (auto/textile/markdown) · Y copy context to clipboard · < > resize panes\n\
+LIST    j/k move · Enter open (or fold a group) · Tab to the issue pane · 1/2/3 section · ←/→ previous/next page\n        / search · q saved query · P project tree · f status · m mine/anyone · s sort · G group · z fold all groups\n        x reset ALL filters · Esc clears search · n/] next page · N/[ previous page · r refresh · o browser\n\
+ISSUE   Tab back to the list · 1 Overview · 2 Conversation · 3 Agents · ←/→ previous/next issue · j/k PgUp/PgDn scroll\n        n/N select next/previous #123 link · Enter or click opens it · b or Backspace goes back · Esc leaves the trail\n        c note · s status · p priority · u assignee · d download attachment · a work with agent · r refresh · o browser\n\
+TREE    j/k move · Right/Left expand/collapse · Space toggle · * expand/collapse all · / filter · Enter pick · a all projects\n\
+PICKER  j/k move · / filter · Enter choose · Esc cancel\n\
+EDITOR  type · Enter newline · Ctrl-S save · Esc close (draft kept)\n\
+CONTEXT j/k move · Space include/exclude · x redact · m raise budget · Enter send · A associate only · Y copy what is shown · PgUp/PgDn scroll\n\
+AGENTS  f focus pane · l relink · p primary · d unlink · Enter open issue\n\nAny key closes.";
+
+/// Help text; outside Herdr the agent entries are left out.
+fn help_text(herdr: bool) -> String {
+    if herdr {
+        return HELP.into();
+    }
+    HELP.lines()
+        .filter(|l| !l.starts_with("AGENTS") && !l.starts_with("CONTEXT"))
+        .map(|l| l.replace(" · g agent sessions", "").replace("1/2/3 section", "1/2 section").replace(" · 3 Agents", "").replace(" · a work with agent", ""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_tabs_have_agents_only_in_herdr() {
+        assert_eq!(detail_tabs(true, 4), ["1 Overview", "2 Conversation (4)", "3 Agents"]);
+        assert_eq!(detail_tabs(false, 4), ["1 Overview", "2 Conversation (4)"]);
+    }
+
+    #[test]
+    fn bar_hints_hide_agent_keys_outside_herdr() {
+        let keys = |v, h| bar_hints(v, h).iter().map(|x| x.0).collect::<Vec<_>>();
+        assert!(keys(View::Detail, true).contains(&"a") && keys(View::Detail, true).contains(&"1-3"));
+        assert!(!keys(View::Detail, false).contains(&"a"));
+        assert!(keys(View::Detail, false).contains(&"1-2"));
+        assert!(!keys(View::Detail, false).contains(&"1-3"));
+        assert_eq!(keys(View::Issues, true), keys(View::Issues, false));
+    }
+
+    #[test]
+    fn copy_hint_is_shown_in_both_modes() {
+        for herdr in [true, false] {
+            for v in [View::Issues, View::Detail] {
+                assert!(bar_hints(v, herdr).iter().any(|x| x.0 == "Y" && x.1 == "copy"), "{herdr}");
+            }
+            let h = help_text(herdr);
+            assert!(h.contains("Y copy context") && h.lines().any(|l| l.starts_with("CONTEXT")) == herdr);
+        }
+    }
+
+    #[test]
+    fn help_hides_agent_entries_outside_herdr() {
+        let inside = help_text(true);
+        for w in ["g agent sessions", "3 Agents", "work with agent", "AGENTS ", "CONTEXT", "1/2/3"] {
+            assert!(inside.contains(w), "{w}");
+        }
+        let outside = help_text(false);
+        for w in ["agent", "Agents", "AGENTS", "CONTEXT", "1/2/3"] {
+            assert!(!outside.contains(w), "{w}");
+        }
+        assert!(outside.contains("1/2 section") && outside.contains("2 Conversation"));
+        assert!(outside.lines().count() < inside.lines().count());
     }
 }
