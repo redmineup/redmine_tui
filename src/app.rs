@@ -97,6 +97,7 @@ pub enum FormKind {
     NewConn,
     Search,
     Download(String, String),
+    OobCode,
 }
 pub struct Form {
     pub title: String,
@@ -225,6 +226,7 @@ enum OMsg {
     Done(Result<Tokens, String>),
 }
 struct Oauth {
+    code_tx: std::sync::mpsc::Sender<String>,
     rx: Receiver<OMsg>,
     cancel: Arc<AtomicBool>,
     name: String,
@@ -547,20 +549,33 @@ impl App {
 
     fn start_login(&mut self, name: &str) {
         let Some(conn) = self.cfg.conn(name).cloned() else { return };
-        let Some(secret) = cfg::secret_get(name, "client_secret") else {
-            return self.fail("No client secret stored; delete and re-add the connection");
-        };
+        let secret = cfg::secret_get(name, "client_secret");
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
         let tx2 = tx.clone();
+        let (code_tx, code_rx) = channel::<String>();
         std::thread::spawn(move || {
-            let r = auth::login(&conn, &secret, c2, |u| {
+            let read_code = |cancel: &AtomicBool| {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(180);
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("cancelled".to_string());
+                    }
+                    if std::time::Instant::now() > end {
+                        return Err("timed out waiting for the authorization code".to_string());
+                    }
+                    if let Ok(c) = code_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        return Ok(c);
+                    }
+                }
+            };
+            let r = auth::login(&conn, secret.as_deref(), c2, |u| {
                 let _ = tx.send(OMsg::Url(u));
-            });
+            }, &read_code);
             let _ = tx2.send(OMsg::Done(r));
         });
-        self.oauth = Some(Oauth { rx, cancel, name: name.to_string() });
+        self.oauth = Some(Oauth { code_tx, rx, cancel, name: name.to_string() });
         self.modal = Modal::Wait("Opening browser for authorization…".into());
     }
 
@@ -569,6 +584,22 @@ impl App {
         if let Some(o) = &self.oauth {
             while let Ok(m) = o.rx.try_recv() {
                 match m {
+                    OMsg::Url(u) if self.cfg.conn(&o.name).is_some_and(|c| c.oob) => {
+                        self.modal = Modal::Form(Form {
+                            title: "Authorization code".into(),
+                            help: if self.cfg.conn(&o.name).is_some_and(|c| c.passive) {
+                                format!("Open the application page and press Authorize:\n{u}\n\nThen paste the Authorization code it shows. Enter = submit, Esc = cancel.")
+                            } else {
+                                format!("The browser was opened (if not, visit):\n{u}\n\nApprove the application, then paste the code shown by Redmine. Enter = submit, Esc = cancel.")
+                            },
+                            fields: vec![Field { label: "Code".into(), val: String::new(), secret: false }],
+                            sel: 0,
+                            kind: FormKind::OobCode,
+                        });
+                    }
+                    OMsg::Url(u) if self.cfg.conn(&o.name).is_some_and(|c| c.passive) => {
+                        self.modal = Modal::Wait(format!("Waiting for Authorize. Open the application page and press Authorize:\n\n{u}\n\nEsc cancels."))
+                    }
                     OMsg::Url(u) => self.modal = Modal::Wait(format!("Authorize in the browser (opened automatically). If it did not open, visit:\n\n{u}\n\nEsc cancels.")),
                     OMsg::Done(r) => done = Some((o.name.clone(), r)),
                 }
@@ -1333,16 +1364,17 @@ impl App {
         let f = |l: &str, v: &str, secret| Field { label: l.into(), val: v.into(), secret };
         self.modal = Modal::Form(Form {
             title: "New Redmine connection".into(),
-            help: "OAuth (Redmine 6.1+): Administration → Applications → new CONFIDENTIAL app; redirect URI http://127.0.0.1:<port>/callback; tick the scopes below.\nAPI key (older Redmine): My account → API access key; REST API must be enabled.\nFill only the fields for the chosen auth. Enter = next/submit, Tab = next, Esc = cancel.".into(),
+            help: "OAuth (Redmine 6.1+): Administration → Applications → new CONFIDENTIAL app; redirect URI http://127.0.0.1:<port>/callback; tick the scopes below.\nAPI key (older Redmine): My account → API access key; REST API must be enabled.\nRedirect: loopback (default), oob (app registered with urn:ietf:wg:oauth:2.0:oob; you paste the code) authorize (loopback app; you press Authorize on its Redmine page while this waits) or authorize-oob (oob app; press Authorize there and paste the code it shows).\nFill only the fields for the chosen auth. Enter = next/submit, Tab = next, Esc = cancel.".into(),
             fields: vec![
                 f("Name", "", false),
                 f("URL (https://…)", "https://", false),
                 f("Auth (oauth|apikey)", "oauth", false),
                 f("API key", "", true),
                 f("OAuth client ID", "", false),
-                f("OAuth client secret", "", true),
+                f("OAuth client secret (optional)", "", true),
                 f("OAuth scopes", "view_issues edit_issues add_issue_notes", false),
                 f("Redirect port", "53682", false),
+                f("Redirect (loopback|oob|authorize|authorize-oob)", "loopback", false),
             ],
             sel: 0,
             kind: FormKind::NewConn,
@@ -1372,13 +1404,22 @@ impl App {
                 cfg::secret_set(&name, "api_key", &v(3))?;
             }
             "oauth" => {
-                if v(4).is_empty() || v(5).is_empty() {
-                    return Err("OAuth needs client ID and client secret (Redmine apps are confidential)".into());
+                if v(4).is_empty() {
+                    return Err("OAuth needs a client ID".into());
                 }
                 c.client_id = v(4);
                 c.scopes = v(6);
                 c.port = v(7).parse().map_err(|_| "bad port")?;
-                cfg::secret_set(&name, "client_secret", &v(5))?;
+                (c.oob, c.passive) = match v(8).as_str() {
+                    "oob" => (true, false),
+                    "authorize" => (false, true),
+                    "authorize-oob" => (true, true),
+                    "loopback" | "" => (false, false),
+                    _ => return Err("redirect must be loopback, oob, authorize or authorize-oob".into()),
+                };
+                if !v(5).is_empty() {
+                    cfg::secret_set(&name, "client_secret", &v(5))?;
+                }
             }
             _ => return Err("auth must be oauth or apikey".into()),
         }
@@ -1811,7 +1852,14 @@ impl App {
                 }
             }
             Modal::Form(mut f) => match k.code {
-                KeyCode::Esc => {}
+                KeyCode::Esc => {
+                    if matches!(f.kind, FormKind::OobCode) {
+                        if let Some(o) = self.oauth.take() {
+                            o.cancel.store(true, Ordering::Relaxed);
+                        }
+                        self.fail("Login cancelled");
+                    }
+                }
                 KeyCode::Tab | KeyCode::Down => {
                     f.sel = (f.sel + 1) % f.fields.len();
                     self.modal = Modal::Form(f);
@@ -1941,6 +1989,12 @@ impl App {
                 if let Some(n) = self.filters.search.as_deref().and_then(search_number) {
                     self.open_issue(n, false);
                 }
+            }
+            FormKind::OobCode => {
+                if let Some(o) = &self.oauth {
+                    let _ = o.code_tx.send(f.fields[0].val.clone());
+                }
+                self.modal = Modal::Wait("Exchanging the authorization code…".into());
             }
             FormKind::NewConn => match self.submit_conn(&f) {
                 Ok(name) => {

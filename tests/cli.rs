@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
-const BIN: &str = env!("CARGO_BIN_EXE_herdr-redmine");
+const BIN: &str = env!("CARGO_BIN_EXE_redmine_tui");
 
 struct Mock {
     child: Child,
@@ -897,7 +897,7 @@ fn i_the_plugin_manifest_still_launches_the_binary_for_the_pane_and_the_open_act
     assert_eq!(m["id"].as_str(), Some("bkv.redmine"));
     assert_eq!(
         m["panes"][0]["command"][0].as_str(),
-        Some("bin/herdr-redmine")
+        Some("bin/redmine_tui")
     );
     let open: Vec<&str> = m["actions"][0]["command"]
         .as_array()
@@ -905,7 +905,7 @@ fn i_the_plugin_manifest_still_launches_the_binary_for_the_pane_and_the_open_act
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    assert_eq!(open, ["bin/herdr-redmine", "--action", "open"]);
+    assert_eq!(open, ["bin/redmine_tui", "--action", "open"]);
     let build: Vec<&str> = m["build"][0]["command"]
         .as_array()
         .unwrap()
@@ -3669,24 +3669,6 @@ fn store_secret_honours_a_profile_set_in_the_environment() {
 }
 
 #[test]
-fn the_redmine_binary_is_the_same_cli() {
-    let s = Stand::one();
-    let out = Command::new(env!("CARGO_BIN_EXE_redmine"))
-        .args(["--format", "json", "commands", "--resource", "issue"])
-        .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", s.dir.join("secrets.json"))
-        .env_remove("HERDR_REDMINE_PROFILE")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("issue.list"));
-}
-
-#[test]
 fn issue_and_wiki_text_is_wrapped_in_text_formats_marked_in_machine_ones_and_free_of_control_bytes()
 {
     let s = Stand::one();
@@ -4325,6 +4307,135 @@ fn p23_login_refuses_a_server_without_oauth_and_an_api_key_connection() {
 }
 
 #[test]
+fn p23_an_out_of_band_connection_logs_in_with_a_pasted_code() {
+    let o = OStand::new(&[]);
+    let cfg = o.s.dir.join("config.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{t}oob = true\n")).unwrap();
+    let mut child = Command::new(BIN)
+        .args(["--profile", "operator", "auth", "login", "--no-browser"])
+        .env_remove("HERDR_REDMINE_PROFILE")
+        .env(o.secret_var(), CLIENT_SECRET)
+        .env("HERDR_PLUGIN_CONFIG_DIR", &o.s.dir)
+        .env("HERDR_REDMINE_SECRET_FILE", o.s.dir.join("secrets.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    let mut url = String::new();
+    while err.read_line(&mut line).unwrap() > 0 {
+        if let Some(u) = line.trim().strip_prefix("Authorize at: ") {
+            url = u.to_string();
+            break;
+        }
+        line.clear();
+    }
+    assert!(
+        url.contains("redirect_uri=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob"),
+        "{url}"
+    );
+    let page: Value = ureq::get(&url).call().unwrap().into_json().unwrap();
+    let code = page["code"].as_str().unwrap();
+    writeln!(child.stdin.take().unwrap(), "  {code}  ").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(o.keyring("tokens").is_some());
+    assert_eq!(o.grants(), ["authorization_code"]);
+}
+
+/// The Authorize button of the application page: no `state`, no PKCE challenge, so the login sends no `code_verifier`.
+fn passive_login(
+    o: &OStand,
+    extra_toml: &str,
+    redirect: &str,
+    paste: bool,
+) -> std::process::Output {
+    let cfg = o.s.dir.join("config.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{t}{extra_toml}")).unwrap();
+    let mut child = Command::new(BIN)
+        .args(["--profile", "operator", "auth", "login", "--no-browser"])
+        .env_remove("HERDR_REDMINE_PROFILE")
+        .env(o.secret_var(), CLIENT_SECRET)
+        .env("HERDR_PLUGIN_CONFIG_DIR", &o.s.dir)
+        .env("HERDR_REDMINE_SECRET_FILE", o.s.dir.join("secrets.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    let mut seen = String::new();
+    let want = if paste { "Then paste" } else { "Waiting up to" };
+    while err.read_line(&mut line).unwrap() > 0 {
+        seen += &line;
+        if line.starts_with(want) {
+            break;
+        }
+        line.clear();
+    }
+    assert!(
+        seen.contains("press Authorize") && !seen.contains("Authorize at:"),
+        "{seen}"
+    );
+    let authorize = format!(
+        "http://127.0.0.1:{}/oauth/authorize?client_id=cid&response_type=code&redirect_uri={}",
+        o.s.mocks[0].port, redirect
+    );
+    if paste {
+        let page: Value = ureq::get(&authorize).call().unwrap().into_json().unwrap();
+        let code = page["code"].as_str().unwrap();
+        writeln!(child.stdin.take().unwrap(), "Authorization code:{code}").unwrap();
+    } else {
+        ureq::get(&authorize).call().unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn p23_authorize_button_redirects_to_the_loopback_without_state_or_pkce() {
+    let o = OStand::new(&[]);
+    let redirect = format!("http://127.0.0.1:{}/callback", o.port);
+    let out = passive_login(&o, "passive = true\n", &redirect, false);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(o.keyring("tokens").is_some());
+    assert_eq!(o.grants(), ["authorization_code"]);
+}
+
+#[test]
+fn p23_authorize_button_code_is_pasted_without_pkce() {
+    let o = OStand::new(&[]);
+    let out = passive_login(
+        &o,
+        "oob = true\npassive = true\n",
+        "urn:ietf:wg:oauth:2.0:oob",
+        true,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(o.keyring("tokens").is_some());
+    assert_eq!(o.grants(), ["authorization_code"]);
+}
+
+#[test]
 fn p23_a_wrong_client_secret_fails_the_login_without_echoing_it() {
     let o = OStand::new(&[]);
     let sv = o.secret_var();
@@ -4337,17 +4448,6 @@ fn p23_a_wrong_client_secret_fails_the_login_without_echoing_it() {
     );
     assert!(!l.stderr.contains("wr0ng-s3cret") && !l.stdout.contains("wr0ng-s3cret"));
     assert_eq!(o.keyring("tokens"), None);
-    // without any client secret the command says which variable to set
-    let n = Command::new(BIN)
-        .args(["--profile", "operator", "auth", "login", "--no-browser"])
-        .env_remove("HERDR_REDMINE_PROFILE")
-        .env("HERDR_PLUGIN_CONFIG_DIR", &o.s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", o.s.dir.join("secrets.json"))
-        .output()
-        .unwrap();
-    let e = String::from_utf8_lossy(&n.stderr);
-    assert_eq!(n.status.code(), Some(3), "{e}");
-    assert!(e.contains(&sv), "{e}");
 }
 
 /// The only test that uses the real OS keychain (the default store when `HERDR_REDMINE_SECRET_FILE` is unset). Not run by

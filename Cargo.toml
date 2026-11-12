@@ -1,17 +1,10 @@
 [package]
-name = "herdr-redmine"
+name = "redmine_tui"
 version = "0.1.0"
 edition = "2024"
 
-# `herdr-redmine` is what the Herdr plugin runs (bin/herdr-redmine); `redmine` is the same program under the CLI's own
-# name, installed next to it by `cargo install --path . --root .`.
 [[bin]]
-name = "herdr-redmine"
-path = "src/main.rs"
-
-[[bin]]
-name = "redmine"
-test = false
+name = "redmine_tui"
 path = "src/main.rs"
 
 [dependencies]

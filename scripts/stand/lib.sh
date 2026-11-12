@@ -5,7 +5,7 @@ set -u
 STAND_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$STAND_DIR/../.." && pwd)"
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
-BIN="$ROOT/target/debug/herdr-redmine"
+BIN="$ROOT/target/debug/redmine_tui"
 FAILS=0
 step() { printf '\n$ %s\n' "$*"; }
 ok() { printf 'PASS: %s\n' "$*"; }

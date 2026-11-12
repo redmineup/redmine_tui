@@ -4,15 +4,15 @@ This file provides guidance to coding agents when working with code in this repo
 
 ## What this is
 
-A Herdr plugin (`herdr-plugin.toml`, id `bkv.redmine`): one Rust binary that is both a ratatui TUI (no arguments) to browse Redmine issues and hand them to coding agents in other Herdr panes, and a CLI (`herdr-redmine <resource> <operation>`) that agents and scripts use to read and change issues. Herdr builds it with `cargo install --path . --root . --locked`, so the binary lands in `bin/herdr-redmine` (gitignored, as is `target`).
+A Herdr plugin (`herdr-plugin.toml`, id `bkv.redmine`): one Rust binary that is both a ratatui TUI (no arguments) to browse Redmine issues and hand them to coding agents in other Herdr panes, and a CLI (`redmine_tui <resource> <operation>`) that agents and scripts use to read and change issues. Herdr builds it with `cargo install --path . --root . --locked`, so the binary lands in `bin/redmine_tui` (gitignored, as is `target`).
 
 ## Commands
 
 `cargo` is not on the agent shell's `PATH`: prepend `~/.rustup/toolchains/stable-aarch64-apple-darwin/bin`.
 
-**Done** means `scripts/fmt-new.sh` (rustfmt on the CLI files only: the TUI files are not reformatted, so never run plain `cargo fmt`), `cargo clippy --all-targets -- -D warnings`, `cargo test` and `python3 scripts/smoke.py` pass (`scripts/stand/p0-gate.sh` runs all of them plus every stand and prints the A-F, I scenario table) AND `bin/` is rebuilt with `cargo install --path . --root . --locked`. Herdr runs `bin/herdr-redmine`, never `target/`, and a running pane keeps its old binary until reopened: tell the user to reopen it. A git pre-commit hook (`.githooks`, enabled with `git config core.hooksPath .githooks`) runs clippy and tests.
+**Done** means `scripts/fmt-new.sh` (rustfmt on the CLI files only: the TUI files are not reformatted, so never run plain `cargo fmt`), `cargo clippy --all-targets -- -D warnings`, `cargo test` and `python3 scripts/smoke.py` pass (`scripts/stand/p0-gate.sh` runs all of them plus every stand and prints the A-F, I scenario table) AND `bin/` is rebuilt with `cargo install --path . --root . --locked`. Herdr runs `bin/redmine_tui`, never `target/`, and a running pane keeps its old binary until reopened: tell the user to reopen it. A git pre-commit hook (`.githooks`, enabled with `git config core.hooksPath .githooks`) runs clippy and tests.
 
-- Build: `cargo build` (smoke test expects `target/debug/herdr-redmine`)
+- Build: `cargo build` (smoke test expects `target/debug/redmine_tui`)
 - Unit tests: `cargo test` (single: `cargo test <name>`); tests live inline in each module. `tests/cli.rs` runs the real binary against the mock Redmine (`scripts/stand/mock_redmine.py`), test names start with the spec scenario letter (`a_`..`f_`, `i_`, `p23_`); macOS only. Tests, stands, smoke and bench keep secrets in a per-run file store (`HERDR_REDMINE_SECRET_FILE`, ADR-0015) and never touch the OS keychain; the one keychain test is `#[ignore]`d, run it by hand only
 - Stands: `scripts/stand/p0-N.sh`, `p1-N.sh`, `p2-N.sh` print the real output of one ticket against the mock; `scripts/stand/shell.sh` is an interactive shell with a `redmine` alias.
 - End-to-end smoke: `python3 scripts/smoke.py` — mock Redmine on localhost plus the real TUI in a pty (API-key auth through the file store).

@@ -16,6 +16,13 @@ pub struct Conn {
     pub port: u16,
     #[serde(default)]
     pub allow_http: bool,
+    /// The application's redirect URI is `urn:ietf:wg:oauth:2.0:oob`: the code is pasted, no loopback port.
+    #[serde(default)]
+    pub oob: bool,
+    /// Login starts from the Redmine application page (its Authorize button): nothing is opened, the loopback port takes
+    /// the redirect, which carries no `state` and no PKCE challenge.
+    #[serde(default)]
+    pub passive: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,7 +124,7 @@ fn env_nonempty(name: &str) -> Option<String> {
 }
 
 /// A Connection described by the environment alone: `REDMINE_URL`, and for OAuth `REDMINE_OAUTH_CLIENT_ID`
-/// (+ `REDMINE_OAUTH_SCOPES`, `REDMINE_OAUTH_PORT`). Plain http still needs `REDMINE_ALLOW_HTTP=1` and a loopback host.
+/// (+ `REDMINE_OAUTH_SCOPES`, `REDMINE_OAUTH_PORT`, `REDMINE_OAUTH_OOB=1` for an out-of-band redirect). Plain http still needs `REDMINE_ALLOW_HTTP=1` and a loopback host.
 pub fn env_conn() -> Option<Conn> {
     let url = env_nonempty("REDMINE_URL")?;
     let client_id = env_nonempty("REDMINE_OAUTH_CLIENT_ID");
@@ -129,6 +136,8 @@ pub fn env_conn() -> Option<Conn> {
         port: env_nonempty("REDMINE_OAUTH_PORT").and_then(|p| p.parse().ok()).unwrap_or(0),
         client_id: client_id.unwrap_or_default(),
         allow_http: env_nonempty("REDMINE_ALLOW_HTTP").as_deref() == Some("1"),
+        oob: env_nonempty("REDMINE_OAUTH_OOB").as_deref() == Some("1"),
+        passive: env_nonempty("REDMINE_OAUTH_PASSIVE").as_deref() == Some("1"),
     })
 }
 
@@ -237,7 +246,12 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+pub const OOB_REDIRECT: &str = "urn:ietf:wg:oauth:2.0:oob";
+
 pub fn redirect_uri(c: &Conn) -> String {
+    if c.oob {
+        return OOB_REDIRECT.into();
+    }
     format!("http://127.0.0.1:{}/callback", if c.port == 0 { 53682 } else { c.port })
 }
 

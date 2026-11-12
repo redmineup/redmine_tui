@@ -225,11 +225,13 @@ fn credentials(c: &Conn) -> Value {
     let tokens = cfg::credential(&c.name, "tokens")
         .and_then(|(t, s)| auth::parse_tokens(&t).map(|t| (t, s)));
     let secret = cfg::credential(&c.name, "client_secret");
-    match (tokens, secret) {
-        (Some((t, s)), Some((_, cs))) => {
+    match tokens {
+        Some((t, s)) => {
             let mut o = src(&s);
             o["state"] = json!("present");
-            o["client_secret_source"] = json!(cs.label());
+            if let Some((_, cs)) = secret {
+                o["client_secret_source"] = json!(cs.label());
+            }
             o["refreshable"] = json!(t.refresh.is_some());
             if t.expires_at != 0 {
                 o["expires_at"] = json!(t.expires_at);
@@ -237,16 +239,7 @@ fn credentials(c: &Conn) -> Value {
             }
             o
         }
-        (t, cs) => {
-            let mut o = json!({"state": "missing"});
-            if t.is_none() {
-                o["tokens_variable"] = json!(cfg::env_vars(&c.name, "tokens")[0]);
-            }
-            if cs.is_none() {
-                o["client_secret_variable"] = json!(cfg::env_vars(&c.name, "client_secret")[0]);
-            }
-            o
-        }
+        None => json!({"state": "missing", "tokens_variable": cfg::env_vars(&c.name, "tokens")[0]}),
     }
 }
 
@@ -292,19 +285,7 @@ fn auth_login(c: &Conn, no_browser: bool) -> Result<Value, Error> {
             false,
         )
     })?;
-    let Some((secret, _)) = cfg::credential(&c.name, "client_secret") else {
-        return Err(Error::new(
-            "no_credentials",
-            &format!(
-                "connection '{}': no client secret; set {} or pipe it to --store-secret {} client_secret",
-                c.name,
-                cfg::env_vars(&c.name, "client_secret")[0],
-                c.name
-            ),
-            3,
-            false,
-        ));
-    };
+    let secret = cfg::credential(&c.name, "client_secret").map(|(s, _)| s);
     match auth::server_supports_oauth(c) {
         Ok(true) => {}
         Ok(false) => {
@@ -321,18 +302,44 @@ fn auth_login(c: &Conn, no_browser: bool) -> Result<Value, Error> {
         Err(m) => return Err(Error::new("network", &m, 8, true)),
     }
     let announce = |url: String| {
+        if c.passive {
+            eprintln!("Open the application page {url} and press Authorize.");
+            if c.oob {
+                eprintln!("Then paste the Authorization code it shows and press Enter:");
+            } else {
+                eprintln!(
+                    "Waiting up to 3 minutes for the redirect to {}.",
+                    cfg::redirect_uri(c)
+                );
+            }
+            return;
+        }
         eprintln!("Authorize at: {url}");
-        eprintln!(
-            "Waiting up to 3 minutes for the redirect to {}; on another machine forward that port first (ssh -L).",
-            cfg::redirect_uri(c)
-        );
+        if c.oob {
+            eprintln!(
+                "Approve, then paste the authorization code shown by the Server and press Enter:"
+            );
+        } else {
+            eprintln!(
+                "Waiting up to 3 minutes for the redirect to {}; on another machine forward that port first (ssh -L).",
+                cfg::redirect_uri(c)
+            );
+        }
+    };
+    let read_code = |_: &std::sync::atomic::AtomicBool| {
+        let mut l = String::new();
+        std::io::stdin()
+            .read_line(&mut l)
+            .map_err(|e| format!("cannot read the code: {e}"))?;
+        Ok(l)
     };
     let tokens = auth::login_with(
         c,
-        &secret,
+        secret.as_deref(),
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         announce,
         !no_browser,
+        &read_code,
     )
     .map_err(|m| {
         Error::new(
