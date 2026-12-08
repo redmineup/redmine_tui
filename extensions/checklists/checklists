@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Checklists extension executable (namespace `checklists`) for the RedmineUP plugin redmine_checklists.
+herdr-redmine extension protocol 1 (docs/adr/0013-extension-protocol.md): one JSON object per line on stdin/stdout.
+All Server access goes through the host (`host.call` with `params.rest`): no HTTP, no Credential here.
+Item text is Untrusted content: it is only copied into the result (named in `untrusted`), never interpreted."""
+import json
+import sys
+
+NAME = "checklists"
+VERSION = "0.1"
+MAX_SUBJECT = 1000  # redmine_checklists: validates_length_of :subject, maximum: 1000
+
+
+def _id(desc):
+    return [{"name": "id", "type": "integer", "required": True, "description": desc}]
+
+
+ISSUE = [{"name": "issue_id", "type": "integer", "required": True, "description": "issue id"}]
+CMDS = [
+    {"name": "checklists.list", "summary": "Checklist items of an issue, ordered by position, sections marked",
+     "permission": "checklists.read", "access": "read", "broker_reads": True, "inputs": ISSUE},
+    {"name": "checklists.done", "summary": "Mark a checklist item done (Server needs edit_checklists)",
+     "permission": "checklists.write", "access": "write", "broker_reads": True, "inputs": _id("checklist item id")},
+    {"name": "checklists.undone", "summary": "Mark a checklist item not done (Server needs edit_checklists)",
+     "permission": "checklists.write", "access": "write", "broker_reads": True, "inputs": _id("checklist item id")},
+    {"name": "checklists.add", "summary": "Append an item or a section to an issue's checklist",
+     "permission": "checklists.write", "access": "write", "broker_reads": True,
+     "inputs": ISSUE + [
+         {"name": "subject", "type": "string", "required": True, "description": "item text (Untrusted content on the way back)"},
+         {"name": "is_section", "type": "boolean", "required": False, "description": "true for a section heading"},
+         {"name": "position", "type": "integer", "required": False, "description": "position; default is the end"}]},
+    {"name": "checklists.update", "summary": "Change the text, section flag or position of an item",
+     "permission": "checklists.write", "access": "write", "broker_reads": True,
+     "inputs": _id("checklist item id") + [
+         {"name": "subject", "type": "string", "required": False, "description": "new text"},
+         {"name": "is_section", "type": "boolean", "required": False, "description": "section flag"},
+         {"name": "position", "type": "integer", "required": False, "description": "new position"}]},
+    {"name": "checklists.delete", "summary": "Delete a checklist item", "permission": "checklists.write", "access": "write",
+     "destructive": True, "broker_reads": True, "inputs": _id("checklist item id")},
+]
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def rest(method, path, body=None):
+    """One brokered plugin call; returns the Server's data or raises the host's stable error."""
+    p = {"method": method, "path": path}
+    if body is not None:
+        p["body"] = body
+    send({"id": "b%d" % rest.n, "method": "host.call", "params": {"rest": p}})
+    rest.n += 1
+    line = sys.stdin.readline()
+    if not line:
+        raise Fail("host_gone", "the host closed the connection")
+    reply = json.loads(line)
+    if "error" in reply:
+        e = reply["error"]
+        raise Fail(str(e.get("code", "host_error")), str(e.get("message", "")))
+    return (reply.get("result") or {}).get("data")
+
+
+rest.n = 1
+
+
+def int_arg(args, key):
+    v = args.get(key)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise Fail("invalid_args", "%s must be a positive integer" % key)
+    return v
+
+
+def bool_arg(args, key):
+    v = args.get(key)
+    if not isinstance(v, bool):
+        raise Fail("invalid_args", "%s must be true or false" % key)
+    return v
+
+
+def subject_arg(args):
+    v = args.get("subject")
+    if not isinstance(v, str) or not v.strip() or len(v) > MAX_SUBJECT:
+        raise Fail("invalid_args", "subject must be a non-empty string of at most %d characters" % MAX_SUBJECT)
+    return v
+
+
+def item(c):
+    return {"id": c.get("id"), "issue_id": c.get("issue_id"), "position": c.get("position"),
+            "kind": "section" if c.get("is_section") else "item", "is_done": bool(c.get("is_done")),
+            "subject": c.get("subject")}
+
+
+def listing(issue_id):
+    d = rest("GET", "/issues/%d/checklists.json" % issue_id) or {}
+    rows = d.get("checklists", d.get("checklist", []))  # Redmine names the JSON array after the api.array key
+    items = sorted((item(c) for c in rows if isinstance(c, dict)), key=lambda i: (i["position"] or 0, i["id"] or 0))
+    real = [i for i in items if i["kind"] == "item"]
+    return {"issue_id": issue_id, "items": items,
+            "progress": {"done": sum(i["is_done"] for i in real), "total": len(real)}, "untrusted": ["items[].subject"]}
+
+
+def reread(item_id):
+    d = rest("GET", "/checklists/%d.json" % item_id) or {}
+    return item(d.get("checklist", {}))
+
+
+def set_done(args, value):
+    iid = int_arg(args, "id")
+    # PUT /checklists/:id/done answers only js/html and has no API auth in the plugin, so the toggle goes through the update
+    # endpoint with only is_done in the body: the other attributes stay as they are.
+    rest("PUT", "/checklists/%d.json" % iid, {"checklist": {"is_done": value}})
+    now = reread(iid)
+    return {"item": now, "verified": now["is_done"] is value, "untrusted": ["item.subject"]}
+
+
+def add(args):
+    issue_id = int_arg(args, "issue_id")
+    f = {"subject": subject_arg(args)}
+    if "is_section" in args:
+        f["is_section"] = bool_arg(args, "is_section")
+    if "position" in args:
+        f["position"] = int_arg(args, "position")
+    d = rest("POST", "/issues/%d/checklists.json" % issue_id, {"checklist": f}) or {}
+    new = item(d.get("checklist", {}))
+    if new["id"] is None:
+        raise Fail("bad_server_reply", "the Server did not return the new item")
+    now = reread(new["id"])
+    return {"item": now, "verified": now["subject"] == f["subject"] and now["issue_id"] == issue_id, "untrusted": ["item.subject"]}
+
+
+def update(args):
+    iid = int_arg(args, "id")
+    f = {}
+    if args.get("subject") is not None:
+        f["subject"] = subject_arg(args)
+    if "is_section" in args:
+        f["is_section"] = bool_arg(args, "is_section")
+    if "position" in args:
+        f["position"] = int_arg(args, "position")
+    if not f:
+        raise Fail("invalid_args", "give at least one of subject, is_section, position")
+    rest("PUT", "/checklists/%d.json" % iid, {"checklist": f})
+    now = reread(iid)
+    ok = ("subject" not in f or now["subject"] == f["subject"]) \
+        and ("is_section" not in f or (now["kind"] == "section") == f["is_section"]) \
+        and ("position" not in f or now["position"] == f["position"])
+    return {"item": now, "verified": ok, "untrusted": ["item.subject"]}
+
+
+def delete(args):
+    iid = int_arg(args, "id")
+    rest("DELETE", "/checklists/%d.json" % iid)
+    try:
+        reread(iid)
+        gone = False
+    except Fail as e:
+        if e.code != "not_found":
+            raise
+        gone = True
+    return {"id": iid, "deleted": gone, "verified": gone}
+
+
+def execute(cmd, args):
+    if cmd == "checklists.list":
+        return listing(int_arg(args, "issue_id"))
+    if cmd == "checklists.done":
+        return set_done(args, True)
+    if cmd == "checklists.undone":
+        return set_done(args, False)
+    if cmd == "checklists.add":
+        return add(args)
+    if cmd == "checklists.update":
+        return update(args)
+    if cmd == "checklists.delete":
+        return delete(args)
+    raise Fail("unknown_command", "no such command: %s" % cmd)
+
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg["method"]
+    if m == "initialize":
+        send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": VERSION}})
+    elif m == "commands":
+        send({"id": msg["id"], "result": {"commands": CMDS}})
+    elif m == "execute":
+        p = msg["params"]
+        try:
+            send({"id": msg["id"], "result": execute(p["command"], p.get("args") or {})})
+        except Fail as e:
+            send({"id": msg["id"], "error": {"code": e.code, "message": e.message}})
+    elif m == "shutdown":
+        send({"id": msg["id"], "result": {}})
+        break

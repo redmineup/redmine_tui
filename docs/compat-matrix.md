@@ -25,7 +25,7 @@ Sources: redmine_6 (6.1.5, Doorkeeper 5.8.2), /Users/bkv/dev/plugins/*, herdr 0.
 | Finding | Consequence |
 |---|---|
 | `GET /issues/:id/checklists.json`: id, subject, is_done, position, is_section | Read OK, ordered by position. |
-| `PUT /checklists/:id.json` (update) and `PUT /checklists/:id/done` (needs `done_checklists` perm, `is_done=true|false`) | Use `/done` for toggle: structure untouched, own permission. |
+| `PUT /checklists/:id.json` (update; `accept_api_auth`, needs `edit_checklists`) and `PUT /checklists/:id/done` (`done_checklists`, `is_done=true|false`) | `/done` is not in `accept_api_auth` and only answers js/html (`ChecklistsController#done`), so REST cannot reach it. The extension toggles with `PUT /checklists/:id.json` and a body of only `{checklist:{is_done}}`: other attributes untouched, but `edit_checklists` is required. |
 | 404 = plugin absent; 403 = unauthorized | Capability probe per spec §7. |
 
 ## Tags (redmineup_tags)
