@@ -194,6 +194,21 @@ redmine_tui --profile operator ext run helpdesk.reply --args '{"id":45997,"conte
 ```
 
 An issue that is not a ticket (or where the plugin is absent or the ticket is not visible) gives `is_ticket: false` and empty data, not an error (ADR-0006). Message bodies, notes, names and addresses are Untrusted content; the result lists their paths in `untrusted`. There are no To/CC/BCC/From inputs: the Server picks the recipients from the Customer (ADR-0003), so the Review shows an *expected* recipient only. A Reply is never retried; if the Server does not answer the error is `ambiguous_write`: read `helpdesk.timeline` before anything else. Internal-note creation is not provided. Run `helpdesk.reply` only after a person has seen the preview text; the token proves the text was previewed, not by whom (see `docs/security.md`).
+### Tags extension
+
+`extensions/tags/tags` (Python 3, stdlib only) is the extension executable for the RedmineUP Tags plugin (`redmineup_tags`). It speaks to the Server only through the host (`host.call` with `rest`, ADR-0013 addendum); it holds no Credential.
+
+```sh
+redmine_tui --profile operator ext register tags "$PWD/extensions/tags/tags"
+redmine_tui ext run tags.list --args '{"kind":"issue","limit":50}'     # tags with usage counts; no kind = all kinds (administrator)
+redmine_tui ext run tags.get --args '{"id":3}'
+redmine_tui --profile operator ext run tags.create --args '{"name":"urgent","color":"#ff0000"}'
+redmine_tui --profile operator ext run tags.rename --args '{"id":3,"name":"hot"}'
+redmine_tui --profile operator ext run tags.merge --args '{"ids":"2,3","name":"frontend"}'   # the other tags are deleted
+redmine_tui --profile operator ext run tags.delete --args '{"id":3}'
+```
+
+`tags.list` and `tags.get` are reads (`tags.read`); `create`, `rename`, `merge` and `delete` are writes (`tags.write`, `operator`; merge and delete are destructive). The plugin requires a Redmine administrator for everything except `tags.list` with a `kind`. Writes re-read the tag afterwards (rename answers 204). Tags on an issue are not available: the plugin's JSON API does not return `tag_list` and the core `issue update` command has no field for it, so there is no command for them. Paths reached: see `REST_ALLOW` in `src/ext.rs`. Tests: `tests/ext_tags.rs`.
 
 ## Stands and the gate
 

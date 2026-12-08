@@ -1,5 +1,5 @@
 ---
-status: deferred — Helpdesk is not in the current build
+status: accepted — applies to the `helpdesk.reply` Extension executable (extensions/helpdesk); the TUI has no Helpdesk
 ---
 
 # Replies cannot set To, CC or BCC

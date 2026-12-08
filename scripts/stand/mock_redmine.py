@@ -348,6 +348,42 @@ def checklists_route(h, method, path, b):
         c.update({k: f[k] for k in ("subject", "is_done", "position", "is_section") if k in f}); h.send(204); return True
     return False
 # --- end checklists ---
+# --- tags --- (redmineup_tags TagsController: /tags.json, /tags/:id.json, /tags/merge.json; the mock does not model admin-only)
+TAGS = {1: {"name": "backend", "color": "#112233", "count": 3}, 2: {"name": "front", "color": "#445566", "count": 1}, 3: {"name": "frontend", "color": None, "count": 2}}
+TAG_SEQ = [3]
+
+def tag_json(i): return {"id": i, **TAGS[i]}
+
+def tags_route(h, method, p, q, b):
+    """True when the request was a /tags one and has been answered."""
+    m = re.match(r"/tags(?:/(\d+|merge))?\.json$", p)
+    if not m: return False
+    key = m[1]
+    if method == "GET" and key is None:
+        rows = [tag_json(i) for i in sorted(TAGS)]
+        off, lim = int(q.get("offset", 0)), int(q.get("limit", 25))
+        h.send(200, {"tags": rows[off:off + lim], "total_count": len(rows), "offset": off, "limit": lim, "kind": q.get("kind")}); return True
+    if method == "POST" and key is None:
+        t = (b or {}).get("tag", {})
+        if not t.get("name"): h.send(422, {"errors": ["Name cannot be blank"]}); return True
+        TAG_SEQ[0] += 1; TAGS[TAG_SEQ[0]] = {"name": t["name"], "color": t.get("color"), "count": 0}
+        h.send(201, {"tag": tag_json(TAG_SEQ[0])}); return True
+    if method == "POST" and key == "merge":
+        ids, t = [i for i in (b or {}).get("ids", []) if i in TAGS], (b or {}).get("tag", {})
+        if not ids: h.send(404, {}); return True
+        keep = next((i for i in TAGS if TAGS[i]["name"] == t.get("name")), None)
+        if keep is None: TAG_SEQ[0] += 1; keep = TAG_SEQ[0]; TAGS[keep] = {"name": t["name"], "color": t.get("color"), "count": 0}
+        for i in ids:
+            if i != keep: TAGS[keep]["count"] += TAGS.pop(i)["count"]
+        h.send(200, {"tag": tag_json(keep)}); return True
+    if key is None or key == "merge": return False
+    i = int(key)
+    if i not in TAGS: h.send(404, {}); return True
+    if method == "GET": h.send(200, {"tag": tag_json(i)}); return True
+    if method == "PUT": TAGS[i].update({k: v for k, v in (b or {}).get("tag", {}).items() if k in ("name", "color")}); h.send(204); return True
+    if method == "DELETE": del TAGS[i]; h.send(204); return True
+    return False
+# --- end tags ---
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -362,6 +398,7 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path); p = u.path; q = dict(urllib.parse.parse_qsl(u.query)); GETS.append((p, q)); RAW.append((p, u.query)); qm = urllib.parse.parse_qs(u.query)
         if oauth_get(self, p, q): return
         if self.headers.get("X-Redmine-API-Key") != KEY and not bearer_ok(self): return self.send(401, {})
+        if tags_route(self, "GET", p, q, None): return  # tags
         if p == "/users/current.json": return self.send(200, {"user": {"id": 5, "login": "mock", "firstname": "Mock", "lastname": "User"}})
         if p == "/issue_statuses.json": return self.send(200, {"issue_statuses": [{"id": 1, "name": "New", "is_closed": False}, {"id": 2, "name": "In Progress", "is_closed": False}, {"id": 3, "name": "Closed", "is_closed": True}, {"id": 4, "name": "Resolved", "is_closed": False}]})
         if p == "/enumerations/issue_priorities.json": return self.send(200, {"issue_priorities": [{"id": 5, "name": "Normal", "is_default": True}, {"id": 6, "name": "High", "is_default": False}]})
@@ -493,6 +530,7 @@ class H(BaseHTTPRequestHandler):
             if not f.get("content"): return self.send(422, {"errors": ["Content data cannot be blank"]})
             return self.send(201, {"journal_message": {"journal_id": 9900, "from_address": "support@example.com", "to_address": "cust@example.com", "is_incoming": False, "content": f["content"]}})
         # --- end helpdesk ---
+        if tags_route(self, "POST", self.path.split("?")[0], {}, b): return  # tags
         m = re.match(r"/issues/(\d+)/relations\.json", self.path)
         if m:
             r = b.get("relation", {})
@@ -564,6 +602,7 @@ class H(BaseHTTPRequestHandler):
         if "/issues/900" in self.path: return self.close_connection_without_reply()
         if not self.auth_ok(): return
         if checklists_route(self, "PUT", self.path, b): return  # --- checklists ---
+        if tags_route(self, "PUT", self.path.split("?")[0], {}, b): return  # tags
         if re.match(r"/checklists/\d+/done$", self.path): return self.send(200, {})
         m = re.match(r"/projects/([\w-]+)/wiki/([^/]+)\.json", self.path)
         if m:
@@ -617,6 +656,7 @@ class H(BaseHTTPRequestHandler):
         LOG.append(("DELETE", self.path, None))
         if not self.auth_ok(): return
         if checklists_route(self, "DELETE", self.path.split("?")[0], None): return  # --- checklists ---
+        if tags_route(self, "DELETE", self.path.split("?")[0], {}, None): return  # tags
         path = self.path.split("?")[0]; dq = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         m = re.match(r"/projects/([\w-]+)/wiki/([^/]+)\.json", path)
         if m:

@@ -2,7 +2,7 @@
 
 Terms are defined in [GLOSSARY.md](../GLOSSARY.md); decisions behind the non-obvious choices are in [docs/adr](./adr). This file shows how the terms fit together: who owns what, how things change over time, and the rules that must always hold.
 
-Helpdesk (tickets, customer email) and the other RedmineUP extensions are **deferred**: decided in outline, not built. They are described in section 9 so the model stays ready for them.
+Helpdesk (tickets, customer email), Checklists and Tags exist as **Extension executables** in `extensions/` (CLI only, registered with `ext register`, ADR-0013); the TUI does not show them yet. Agile is deferred. They are described in section 9 so the model stays ready for them.
 
 ## 1. Bounded areas
 
@@ -264,6 +264,6 @@ An Association with a known session id is never matched by pane. Only a Pending 
 | CLI | Operations for projects, metadata, users, issue list/get/search, saved queries, create, update, delete, Notes, relations; Profiles, Dry run, Verified, discovery (`commands`, `schema`, `capabilities`), JSON and compact output; time entries, versions, categories, wiki pages, attachments, memberships and roles, Delta (`issue changes`), Batch, the Context command, extension executables | Brokered writes for extension executables; conditional writes (`--if-updated-at`); the TUI does not yet use the shared operations layer |
 | Agent handoff | New or existing Agent session, Context with preview/Redaction/budget, Associations, Relink, Primary | **Proposed change** and approval, **Publish summary** |
 | Extension executables | Registration by absolute path with content hash, JSON-lines protocol 1 (`initialize`, `commands`, `execute`, `shutdown`), namespaced commands and permissions, host-side policy, timeout and crash isolation, scrubbed environment, read-only request broker (ADR-0013) | Brokered writes, sandboxing |
-| Extensions | — | Helpdesk (tickets, Messages, Direction, Internal note, Reply with Review; see ADR-0003 and ADR-0006), Checklists, Tags |
+| Extensions | Helpdesk (tickets, Messages, Direction, reviewed Reply; ADR-0003), Checklists, Tags as Extension executables | Internal note creation, issue tags, TUI views, Agile |
 
 When Helpdesk returns, the safety rules it needs are already decided: an internal note never produces an email; a Reply is sent only after Review and an explicit action, never by an Agent; an Ambiguous write of a Reply is reported as unknown; Direction comes only from Helpdesk metadata; the Server chooses the recipients.

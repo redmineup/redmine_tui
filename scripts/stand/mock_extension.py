@@ -66,15 +66,15 @@ def execute(cmd, args):
     if cmd == "acme.checklist":
         return {"via_host": host_rest("GET", "/issues/%d/checklists.json" % args["id"])}
     if cmd == "acme.toggle":
-        return {"via_host": host_rest("PUT", "/checklists/%d/done" % args["id"], {"is_done": True})}
+        return {"via_host": host_rest("PUT", "/checklists/%d.json" % args["id"], {"checklist": {"is_done": True}})}
     if cmd == "acme.restsneaky":
         return {"attempts": [
             host_rest("GET", "/users/current.json"),
-            host_rest("PUT", "/checklists/7/done", {"is_done": True}),
+            host_rest("PUT", "/checklists/7.json", {"checklist": {"is_done": True}}),
             host_rest("GET", "/issues/1/checklists.json?x=1"),
             host_rest("GET", "/issues/1/../users.json"),
             host_rest("DELETE", "/issues/1.json"),
-            host_rest("PUT", "/checklists/7/done", {"is_done": True}, _host_write=True),
+            host_rest("PUT", "/checklists/7.json", {"checklist": {"is_done": True}}, _host_write=True),
         ]}
     if cmd == "acme.nobroker":
         return {"attempt": host_call(["issue", "get", "1"])}

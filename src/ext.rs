@@ -912,11 +912,11 @@ const REST_ALLOW: &[(&str, &str)] = &[
     ("GET", "/checklists/:id.json"),
     ("POST", "/issues/:id/checklists.json"),
     ("PUT", "/checklists/:id.json"),
-    ("PUT", "/checklists/:id/done"),
     ("DELETE", "/checklists/:id.json"),
     ("GET", "/tags.json"),
     ("GET", "/tags/:id.json"),
     ("POST", "/tags.json"),
+    ("POST", "/tags/merge.json"),
     ("PUT", "/tags/:id.json"),
     ("DELETE", "/tags/:id.json"),
     ("GET", "/helpdesk_tickets/:id.json"),
@@ -1054,12 +1054,16 @@ mod tests {
     #[test]
     fn rest_allowlist_matches_whole_paths_with_numeric_ids_only() {
         assert!(rest_allowed("GET", "/issues/12/checklists.json"));
-        assert!(rest_allowed("PUT", "/checklists/7/done"));
+        assert!(rest_allowed("PUT", "/checklists/7.json"));
         assert!(rest_allowed("GET", "/tags.json"));
+        assert!(rest_allowed("POST", "/tags/merge.json"));
+        assert!(!rest_allowed("GET", "/tags/merge.json"));
+        assert!(!rest_allowed("GET", "/tags/x.json"));
         assert!(!rest_allowed("GET", "/issues/x/checklists.json"));
         assert!(!rest_allowed("GET", "/issues//checklists.json"));
         assert!(!rest_allowed("GET", "/issues/1/checklists.json/"));
         assert!(!rest_allowed("DELETE", "/issues/1.json"));
+        assert!(!rest_allowed("PUT", "/checklists/7/done"));
         assert!(!rest_allowed("PUT", "/helpdesk_tickets/1.json"));
         assert!(rest_allowed("POST", "/helpdesk/email_note.json"));
         assert!(!rest_allowed("GET", "/helpdesk/email_note.json"));

@@ -3600,7 +3600,7 @@ fn j_host_rest_reaches_only_allowlisted_plugin_paths_and_writes_only_for_write_c
         s.mock()
             .writes()
             .iter()
-            .any(|w| w.0 == "PUT" && w.1 == "/checklists/7/done")
+            .any(|w| w.0 == "PUT" && w.1 == "/checklists/7.json")
     );
 }
 

@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Tags extension executable (namespace `tags`) for the RedmineUP Tags plugin (redmineup_tags), protocol 1 (ADR-0013).
+
+All Redmine access goes through the host (`host.call` with `params.rest`); this program has no credentials and no network.
+Endpoints (TagsController, accept_api_auth): GET /tags.json, GET|PUT|DELETE /tags/:id.json, POST /tags.json,
+POST /tags/merge.json. Everything except `GET /tags.json?kind=<kind>` needs a Redmine administrator.
+
+Tags on an issue are not exposed by the plugin's JSON API (no tag_list in the issue api views), so there is no command
+for them here; see docs/cli.md."""
+import json
+import sys
+
+NAME = "tags"
+VERSION = "0.1"
+ID = {"name": "id", "type": "integer", "required": True, "description": "tag id"}
+COLOR = {"name": "color", "type": "string", "required": False, "description": "color such as #112233"}
+
+COMMANDS = [
+    {"name": "tags.list", "summary": "List tags with usage counts (kind: issue, contact, ... or all; all needs an administrator)",
+     "permission": "tags.read", "access": "read", "broker_reads": True,
+     "inputs": [{"name": "kind", "type": "string", "required": False, "description": "tag kind, e.g. issue; omitted means all"},
+                {"name": "limit", "type": "integer", "required": False, "description": "page size (default 25)"},
+                {"name": "offset", "type": "integer", "required": False, "description": "rows to skip"}]},
+    {"name": "tags.get", "summary": "Show one tag (administrator)", "permission": "tags.read", "access": "read",
+     "broker_reads": True, "inputs": [ID]},
+    {"name": "tags.create", "summary": "Create a tag (administrator)", "permission": "tags.write", "access": "write",
+     "broker_reads": True,
+     "inputs": [{"name": "name", "type": "string", "required": True, "description": "tag name"}, COLOR]},
+    {"name": "tags.rename", "summary": "Rename a tag or change its color (administrator)", "permission": "tags.write",
+     "access": "write", "broker_reads": True,
+     "inputs": [ID, {"name": "name", "type": "string", "required": False, "description": "new name"}, COLOR]},
+    {"name": "tags.delete", "summary": "Delete a tag and remove it everywhere (administrator)", "permission": "tags.write",
+     "access": "write", "destructive": True, "broker_reads": True, "inputs": [ID]},
+    {"name": "tags.merge", "summary": "Merge tags into one (existing or new) tag; the others are deleted (administrator)",
+     "permission": "tags.write", "access": "write", "destructive": True, "broker_reads": True,
+     "inputs": [{"name": "ids", "type": "string", "required": True, "description": "comma-separated ids of the tags to merge, e.g. 2,3"},
+                {"name": "name", "type": "string", "required": True, "description": "name of the resulting tag"}, COLOR]},
+]
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def rest(method, path, query=None, body=None):
+    params = {"method": method, "path": path}
+    if query:
+        params["query"] = query
+    if body is not None:
+        params["body"] = body
+    send({"id": "r", "method": "host.call", "params": {"rest": params}})
+    line = sys.stdin.readline()
+    if not line:
+        raise Fail("host_gone", "the host closed the connection")
+    reply = json.loads(line)
+    if "error" in reply:
+        raise Fail(reply["error"].get("code", "host_error"), reply["error"].get("message", "host refused the call"))
+    return reply["result"]["data"]
+
+
+def need_int(args, key, minimum=1):
+    v = args.get(key)
+    if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
+        raise Fail("invalid_arguments", "%s must be an integer >= %d" % (key, minimum))
+    return v
+
+
+def tag_attrs(args, name_required):
+    attrs = {}
+    name = args.get("name")
+    if name is not None or name_required:
+        if not isinstance(name, str) or not name.strip():
+            raise Fail("invalid_arguments", "name must be a non-empty string")
+        attrs["name"] = name.strip()
+    if args.get("color") is not None:
+        if not isinstance(args["color"], str):
+            raise Fail("invalid_arguments", "color must be a string")
+        attrs["color"] = args["color"]
+    return attrs
+
+
+def show(tag_id):
+    return rest("GET", "/tags/%d.json" % tag_id)["tag"]
+
+
+def execute(cmd, args):
+    if cmd == "tags.list":
+        query = {}
+        if args.get("kind"):
+            query["kind"] = str(args["kind"])
+        if args.get("limit") is not None:
+            query["limit"] = need_int(args, "limit")
+        if args.get("offset") is not None:
+            query["offset"] = need_int(args, "offset", 0)
+        d = rest("GET", "/tags.json", query)
+        return {"tags": d.get("tags", []), "total_count": d.get("total_count"),
+                "offset": d.get("offset"), "limit": d.get("limit")}
+    if cmd == "tags.get":
+        return {"tag": show(need_int(args, "id"))}
+    if cmd == "tags.create":
+        return {"tag": rest("POST", "/tags.json", body={"tag": tag_attrs(args, True)})["tag"]}
+    if cmd == "tags.rename":
+        tag_id = need_int(args, "id")
+        attrs = tag_attrs(args, False)
+        if not attrs:
+            raise Fail("invalid_arguments", "give name and/or color")
+        rest("PUT", "/tags/%d.json" % tag_id, body={"tag": attrs})
+        return {"tag": show(tag_id)}  # update answers 204: re-read, the Server's copy is the truth
+    if cmd == "tags.delete":
+        tag_id = need_int(args, "id")
+        before = show(tag_id)
+        rest("DELETE", "/tags/%d.json" % tag_id)
+        return {"deleted": before}
+    if cmd == "tags.merge":
+        try:
+            ids = [int(x) for x in args["ids"].split(",") if x.strip()]
+        except ValueError:
+            ids = []
+        if not ids or any(i < 1 for i in ids):
+            raise Fail("invalid_arguments", "ids must be comma-separated tag ids, e.g. 2,3")
+        d = rest("POST", "/tags/merge.json", body={"ids": ids, "tag": tag_attrs(args, True)})
+        return {"tag": d["tag"], "merged_ids": ids}
+    raise Fail("unknown_command", cmd)
+
+
+def main():
+    for line in sys.stdin:
+        msg = json.loads(line)
+        m = msg["method"]
+        if m == "initialize":
+            send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": VERSION}})
+        elif m == "commands":
+            send({"id": msg["id"], "result": {"commands": COMMANDS}})
+        elif m == "execute":
+            p = msg["params"]
+            try:
+                send({"id": msg["id"], "result": execute(p["command"], p.get("args") or {})})
+            except Fail as e:
+                send({"id": msg["id"], "error": {"code": e.code, "message": e.message}})
+        elif m == "shutdown":
+            send({"id": msg["id"], "result": {}})
+            break
+
+
+if __name__ == "__main__":
+    main()
