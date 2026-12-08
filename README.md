@@ -74,7 +74,7 @@ A change is done when fmt, clippy, `cargo test`, `smoke.py` pass and `bin/` is r
 
 ## CI
 
-`.gitlab-ci.yml` runs `scripts/stand/p2-gate.sh` on Linux for merge requests and branch pushes.
+There is no CI: everything is tested locally with `scripts/stand/p2-gate.sh`.
 
 ## Layout
 
