@@ -164,6 +164,22 @@ redmine_tui ext list                                                          # 
 
 A read command runs under any profile, a write needs `operator`; the host checks that before it starts the program, with no Credential in its environment, arguments or messages. It is killed at its deadline (default 10 s) and a crash, bad JSON or oversized output is exit 14 with a stable code. If the file changes after registration it is not run (`extension_changed`) until you inspect it and register it again. A command that declared `broker_reads` may ask the host for Redmine reads under your profile; brokered writes do not exist yet. The protocol is documented in [ADR-0013](./adr/0013-extension-protocol.md) and exercised by `scripts/stand/mock_extension.py`.
 
+### Tags extension
+
+`extensions/tags/tags` (Python 3, stdlib only) is the extension executable for the RedmineUP Tags plugin (`redmineup_tags`). It speaks to the Server only through the host (`host.call` with `rest`, ADR-0013 addendum); it holds no Credential.
+
+```sh
+redmine_tui --profile operator ext register tags "$PWD/extensions/tags/tags"
+redmine_tui ext run tags.list --args '{"kind":"issue","limit":50}'     # tags with usage counts; no kind = all kinds (administrator)
+redmine_tui ext run tags.get --args '{"id":3}'
+redmine_tui --profile operator ext run tags.create --args '{"name":"urgent","color":"#ff0000"}'
+redmine_tui --profile operator ext run tags.rename --args '{"id":3,"name":"hot"}'
+redmine_tui --profile operator ext run tags.merge --args '{"ids":"2,3","name":"frontend"}'   # the other tags are deleted
+redmine_tui --profile operator ext run tags.delete --args '{"id":3}'
+```
+
+`tags.list` and `tags.get` are reads (`tags.read`); `create`, `rename`, `merge` and `delete` are writes (`tags.write`, `operator`; merge and delete are destructive). The plugin requires a Redmine administrator for everything except `tags.list` with a `kind`. Writes re-read the tag afterwards (rename answers 204). Tags on an issue are not available: the plugin's JSON API does not return `tag_list` and the core `issue update` command has no field for it, so there is no command for them. Paths reached: see `REST_ALLOW` in `src/ext.rs`. Tests: `tests/ext_tags.rs`.
+
 ## Stands and the gate
 
 `scripts/stand/p0-N.sh` and `p1-N.sh` start a mock Redmine, run the commands of one ticket against it and print the real output. `scripts/stand/shell.sh` opens a shell with a `redmine` alias against the same mock. `scripts/stand/p0-gate.sh` is the P0 release gate (fmt, clippy, `cargo test` including `tests/cli.rs`, `smoke.py`, every stand) and ends with a PASS/FAIL table for acceptance scenarios A-F and I. `scripts/stand/p1-gate.sh` runs the same checks plus the P1 stands (`p1-1.sh`: time entries, versions, categories; `p1-2.sh`: wiki pages and attachments; `p1-3.sh`: memberships and roles; `p1-4.sh`: delta boundaries and the 20-operation batch of scenario G; `p1-5.sh`: deterministic context of scenario H and a short benchmark run; `p1-6.sh`: extension protocol, scenario J) and prints a PASS/FAIL table for acceptance scenarios G, H and J. macOS only, because API keys go through the keychain.

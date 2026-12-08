@@ -917,6 +917,7 @@ const REST_ALLOW: &[(&str, &str)] = &[
     ("GET", "/tags.json"),
     ("GET", "/tags/:id.json"),
     ("POST", "/tags.json"),
+    ("POST", "/tags/merge.json"),
     ("PUT", "/tags/:id.json"),
     ("DELETE", "/tags/:id.json"),
     ("GET", "/helpdesk_tickets/:id.json"),
@@ -1055,6 +1056,9 @@ mod tests {
         assert!(rest_allowed("GET", "/issues/12/checklists.json"));
         assert!(rest_allowed("PUT", "/checklists/7/done"));
         assert!(rest_allowed("GET", "/tags.json"));
+        assert!(rest_allowed("POST", "/tags/merge.json"));
+        assert!(!rest_allowed("GET", "/tags/merge.json"));
+        assert!(!rest_allowed("GET", "/tags/x.json"));
         assert!(!rest_allowed("GET", "/issues/x/checklists.json"));
         assert!(!rest_allowed("GET", "/issues//checklists.json"));
         assert!(!rest_allowed("GET", "/issues/1/checklists.json/"));
