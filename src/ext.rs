@@ -920,6 +920,7 @@ const REST_ALLOW: &[(&str, &str)] = &[
     ("PUT", "/tags/:id.json"),
     ("DELETE", "/tags/:id.json"),
     ("GET", "/helpdesk_tickets/:id.json"),
+    ("POST", "/helpdesk/email_note.json"),
 ];
 
 fn rest_allowed(method: &str, path: &str) -> bool {
@@ -1060,6 +1061,9 @@ mod tests {
         assert!(!rest_allowed("GET", "/issues/1/checklists.json/"));
         assert!(!rest_allowed("DELETE", "/issues/1.json"));
         assert!(!rest_allowed("PUT", "/helpdesk_tickets/1.json"));
+        assert!(rest_allowed("POST", "/helpdesk/email_note.json"));
+        assert!(!rest_allowed("GET", "/helpdesk/email_note.json"));
+        assert!(!rest_allowed("POST", "/helpdesk/email_note.xml"));
         assert!(!rest_allowed("GET", "/users/current.json"));
     }
     use std::os::unix::fs::PermissionsExt;

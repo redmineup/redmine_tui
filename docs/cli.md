@@ -164,10 +164,29 @@ redmine_tui ext list                                                          # 
 
 A read command runs under any profile, a write needs `operator`; the host checks that before it starts the program, with no Credential in its environment, arguments or messages. It is killed at its deadline (default 10 s) and a crash, bad JSON or oversized output is exit 14 with a stable code. If the file changes after registration it is not run (`extension_changed`) until you inspect it and register it again. A command that declared `broker_reads` may ask the host for Redmine reads under your profile; brokered writes do not exist yet. The protocol is documented in [ADR-0013](./adr/0013-extension-protocol.md) and exercised by `scripts/stand/mock_extension.py`.
 
+### Helpdesk extension
+
+`extensions/helpdesk/helpdesk` (Python 3 standard library only) is the Helpdesk extension for the RedmineUP plugin redmine_contacts_helpdesk. Register it like any extension: `redmine_tui --profile operator ext register helpdesk /abs/path/to/extensions/helpdesk/helpdesk`. It reaches Redmine only through the broker (`host.call`, no credentials, no HTTP of its own).
+
+| Command | Access | What it does |
+|---|---|---|
+| `helpdesk.ticket ID` | read | Customer, source, from/to/cc addresses, last response dates and the Messages (Direction, addresses, no bodies) from `GET /helpdesk_tickets/ID.json?include=journal_messages` |
+| `helpdesk.timeline ID` | read | Journals oldest first: a journal with a `journal_message` is a Message (Direction `incoming`/`outgoing` from `is_incoming`), other journals with text are Internal notes, journals without text are changes |
+| `helpdesk.reply_preview ID --content` | read | The Review: exact text, the recipient the Server is expected to use, optional `status_id`/`uploads`, and a `review` token (sha256 over issue, text, status, uploads and recipient). Sends nothing |
+| `helpdesk.reply ID --content --review TOKEN` | write (`operator`) | Sends the Reply: one `POST /helpdesk/email_note.json` with `message[issue_id, content, status_id]` and attachments, only if the token matches a fresh read of the ticket (else `review_mismatch`) |
+
+```sh
+redmine_tui ext run helpdesk.timeline --args '{"id":45997}'
+redmine_tui ext run helpdesk.reply_preview --args '{"id":45997,"content":"Thanks, fixed in 4.6."}'
+redmine_tui --profile operator ext run helpdesk.reply --args '{"id":45997,"content":"Thanks, fixed in 4.6.","review":"<token>"}'
+```
+
+An issue that is not a ticket (or where the plugin is absent or the ticket is not visible) gives `is_ticket: false` and empty data, not an error (ADR-0006). Message bodies, notes, names and addresses are Untrusted content; the result lists their paths in `untrusted`. There are no To/CC/BCC/From inputs: the Server picks the recipients from the Customer (ADR-0003), so the Review shows an *expected* recipient only. A Reply is never retried; if the Server does not answer the error is `ambiguous_write`: read `helpdesk.timeline` before anything else. Internal-note creation is not provided. Run `helpdesk.reply` only after a person has seen the preview text; the token proves the text was previewed, not by whom (see `docs/security.md`).
+
 ## Stands and the gate
 
 `scripts/stand/p0-N.sh` and `p1-N.sh` start a mock Redmine, run the commands of one ticket against it and print the real output. `scripts/stand/shell.sh` opens a shell with a `redmine` alias against the same mock. `scripts/stand/p0-gate.sh` is the P0 release gate (fmt, clippy, `cargo test` including `tests/cli.rs`, `smoke.py`, every stand) and ends with a PASS/FAIL table for acceptance scenarios A-F and I. `scripts/stand/p1-gate.sh` runs the same checks plus the P1 stands (`p1-1.sh`: time entries, versions, categories; `p1-2.sh`: wiki pages and attachments; `p1-3.sh`: memberships and roles; `p1-4.sh`: delta boundaries and the 20-operation batch of scenario G; `p1-5.sh`: deterministic context of scenario H and a short benchmark run; `p1-6.sh`: extension protocol, scenario J) and prints a PASS/FAIL table for acceptance scenarios G, H and J. macOS only, because API keys go through the keychain.
 
 ## Not built yet
 
-Brokered writes for extensions, and the Agile, Helpdesk and Checklists extensions themselves. Helpdesk and other RedmineUP APIs are deferred.
+The Agile and Checklists extensions. Helpdesk Internal-note creation is not provided.
