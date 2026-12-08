@@ -268,6 +268,14 @@ struct Session {
 
 type Broker<'a> = &'a mut dyn FnMut(&Value) -> Result<Value, Error>;
 
+/// What the host lets one running command ask of the broker: its own extension name and whether it was declared
+/// `access: write`. Decided by the host from the registration, never read from the extension's messages.
+pub struct Grant<'a> {
+    pub ext: &'a str,
+    pub write: bool,
+}
+pub type HostBroker<'a> = &'a mut dyn FnMut(&Value, &Grant) -> Result<Value, Error>;
+
 fn crashed(ext: &str, why: &str, code: Option<i32>) -> Error {
     let mut e = Error::new(
         "extension_crashed",
@@ -679,7 +687,7 @@ pub fn run(
     args: &Value,
     profile: policy::Profile,
     dry_run: bool,
-    broker: Broker,
+    broker: HostBroker,
 ) -> Result<Value, Error> {
     let exts = valid(dir)?;
     let Some((e, c)) = exts.iter().find_map(|e| {
@@ -704,11 +712,13 @@ pub fn run(
     }
     let mut s = Session::start(e, e.timeout_ms)?;
     initialize(&mut s, &e.name)?;
+    let grant = Grant {
+        ext: &e.name,
+        write: c.access == "write",
+    };
     let mut gate = |p: &Value| {
         if c.broker_reads {
-            let mut q = p.clone();
-            q["_host_write"] = json!(c.access == "write");
-            broker(&q)
+            broker(p, &grant)
         } else {
             Err(Error::new(
                 "broker_not_permitted",
@@ -718,11 +728,18 @@ pub fn run(
             ))
         }
     };
-    let out = s.call(
-        "execute",
-        json!({"command": c.name, "args": args, "dry_run": dry_run, "profile": profile.name()}),
-        &mut gate,
-    )?;
+    let out = s
+        .call(
+            "execute",
+            json!({"command": c.name, "args": args, "dry_run": dry_run, "profile": profile.name()}),
+            &mut gate,
+        )
+        .map_err(|mut x| {
+            if grant.write && matches!(x.code.as_str(), "extension_timeout" | "extension_crashed") {
+                x.details = json!({"action": "the command may have changed Redmine before it stopped: re-read the resource to learn whether it did; do not blindly retry"});
+            }
+            x
+        })?;
     s.shutdown()?;
     Ok(out)
 }
@@ -843,10 +860,10 @@ pub fn discover(req: &Request, dir: &Path) -> Result<Value, Error> {
 
 /// A host-authorized Redmine read for an extension. The same parser, the same policy and the same Connection as a
 /// command typed by the caller; no profile or Connection choice, no write, no recursion. The extension only ever sees data.
-fn host_call(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
+fn host_call(ctx: &Ctx, p: &Value, g: &Grant) -> Result<Value, Error> {
     let refused = |code: &str, msg: &str| Error::new(code, msg, 4, false);
     if p.get("rest").is_some() {
-        return host_rest(ctx, p);
+        return host_rest(ctx, p, g);
     }
     let argv: Option<Vec<String>> = p["argv"]
         .as_array()
@@ -905,96 +922,192 @@ fn host_call(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
     Ok(json!({"data": data, "total": total}))
 }
 
-/// Paths of RedmineUP plugins an extension may reach through `host.rest`: `:id` is a decimal number, everything else is
-/// literal. Nothing else is reachable, so a registered program cannot use the broker as a generic Redmine client.
-const REST_ALLOW: &[(&str, &str)] = &[
-    ("GET", "/issues/:id/checklists.json"),
-    ("GET", "/checklists/:id.json"),
-    ("POST", "/issues/:id/checklists.json"),
-    ("PUT", "/checklists/:id.json"),
-    ("DELETE", "/checklists/:id.json"),
-    ("GET", "/tags.json"),
-    ("GET", "/tags/:id.json"),
-    ("POST", "/tags.json"),
-    ("POST", "/tags/merge.json"),
-    ("PUT", "/tags/:id.json"),
-    ("DELETE", "/tags/:id.json"),
-    ("GET", "/helpdesk_tickets/:id.json"),
-    ("POST", "/helpdesk/email_note.json"),
-];
-
-fn rest_allowed(method: &str, path: &str) -> bool {
-    let segs: Vec<&str> = path.split('/').collect();
-    REST_ALLOW.iter().any(|(m, pat)| {
-        let ps: Vec<&str> = pat.split('/').collect();
-        *m == method
-            && ps.len() == segs.len()
-            && ps
-                .iter()
-                .zip(&segs)
-                .all(|(a, b)| match a.strip_prefix(":id") {
-                    Some(rest) => {
-                        let n = b.strip_suffix(rest).unwrap_or("");
-                        !n.is_empty()
-                            && n.len() <= 12
-                            && n.bytes().all(|c| c.is_ascii_digit())
-                            && b.ends_with(rest)
-                    }
-                    None => a == b,
-                })
-    })
+/// One Redmine plugin endpoint an extension may reach through `host.rest`. Bound to the extension that owns the plugin
+/// (a registered program cannot use the broker as a generic Redmine client, nor borrow another extension's paths).
+/// `:id` is a decimal number, everything else is literal. `query` lists the only parameter names that may be sent;
+/// `body` lists the only request-body leaves, as dotted paths (`[]` for array items), so a field the extension has no
+/// business setting (Helpdesk recipients, `_method` overrides, `key`, `format`) cannot be smuggled through.
+struct Rest {
+    ext: &'static str,
+    method: &'static str,
+    path: &'static str,
+    query: &'static [&'static str],
+    body: &'static [&'static str],
 }
 
-/// `host.rest`: one allowlisted Redmine plugin call. Reads for any command that declared `broker_reads`; a write only for a
-/// command declared `access: write` (the host injects `_host_write`, an extension cannot set it), which the profile already
-/// had to allow before the program started. Writes are never retried and their result is not verified here.
-fn host_rest(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
-    let refused = |code: &str, msg: &str| Error::new(code, msg, 4, false);
-    let r = &p["rest"];
-    let (Some(method), Some(path)) = (r["method"].as_str(), r["path"].as_str()) else {
+const TAG_BODY: &[&str] = &["tag.name", "tag.color"];
+const REPLY_BODY: &[&str] = &[
+    "message.issue_id",
+    "message.content",
+    "message.status_id",
+    "attachments[].token",
+];
+const fn r(
+    ext: &'static str,
+    method: &'static str,
+    path: &'static str,
+    query: &'static [&'static str],
+    body: &'static [&'static str],
+) -> Rest {
+    Rest {
+        ext,
+        method,
+        path,
+        query,
+        body,
+    }
+}
+const REST_ALLOW: &[Rest] = &[
+    r("checklists", "GET", "/issues/:id/checklists.json", &[], &[]),
+    r("checklists", "GET", "/checklists/:id.json", &[], &[]),
+    r(
+        "checklists",
+        "POST",
+        "/issues/:id/checklists.json",
+        &[],
+        &["checklist.subject"],
+    ),
+    r(
+        "checklists",
+        "PUT",
+        "/checklists/:id.json",
+        &[],
+        &["checklist.subject", "checklist.is_done"],
+    ),
+    r("checklists", "DELETE", "/checklists/:id.json", &[], &[]),
+    r(
+        "tags",
+        "GET",
+        "/tags.json",
+        &["limit", "offset", "kind"],
+        &[],
+    ),
+    r("tags", "GET", "/tags/:id.json", &[], &[]),
+    r("tags", "POST", "/tags.json", &[], TAG_BODY),
+    r("tags", "PUT", "/tags/:id.json", &[], TAG_BODY),
+    r("tags", "DELETE", "/tags/:id.json", &[], &[]),
+    r(
+        "helpdesk",
+        "GET",
+        "/helpdesk_tickets/:id.json",
+        &["include"],
+        &[],
+    ),
+    r(
+        "helpdesk",
+        "POST",
+        "/helpdesk/email_note.json",
+        &[],
+        REPLY_BODY,
+    ),
+];
+
+fn seg_matches(pat: &str, seg: &str) -> bool {
+    match pat.strip_prefix(":id") {
+        Some(suffix) => seg.strip_suffix(suffix).is_some_and(|n| {
+            !n.is_empty() && n.len() <= 12 && n.bytes().all(|c| c.is_ascii_digit())
+        }),
+        None => pat == seg,
+    }
+}
+
+fn path_matches(pat: &str, path: &str) -> bool {
+    let (ps, xs): (Vec<&str>, Vec<&str>) = (pat.split('/').collect(), path.split('/').collect());
+    ps.len() == xs.len() && ps.iter().zip(&xs).all(|(p, x)| seg_matches(p, x))
+}
+
+fn leaves(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, x)| {
+            leaves(
+                x,
+                &if at.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{at}.{k}")
+                },
+                out,
+            )
+        }),
+        Value::Array(a) => a.iter().for_each(|x| leaves(x, &format!("{at}[]"), out)),
+        _ => out.push(at.to_string()),
+    }
+}
+
+/// Everything the host checks before a `host.rest` call touches the network; returns the query to send.
+fn check_rest<'a>(g: &Grant, rest: &'a Value) -> Result<Vec<(&'a str, String)>, Error> {
+    let refused = |code: &str, msg: String| Error::new(code, &msg, 4, false);
+    let (Some(method), Some(path)) = (rest["method"].as_str(), rest["path"].as_str()) else {
         return Err(err(
             "broker_invalid_call",
             "host.rest needs rest.method and rest.path",
         ));
     };
-    if path.contains(['?', '#', '%', '\\']) || path.contains("..") || path.contains("//") {
-        return Err(err(
-            "broker_invalid_call",
-            "rest.path must be a plain path; put parameters in rest.query",
-        ));
-    }
-    if !rest_allowed(method, path) {
+    let Some(e) = REST_ALLOW
+        .iter()
+        .find(|e| e.ext == g.ext && e.method == method && path_matches(e.path, path))
+    else {
         return Err(refused(
             "broker_call_refused",
-            &format!("{method} {path} is not a path extensions may reach"),
+            format!("{method} {path} is not a path '{}' may reach", g.ext),
         ));
-    }
-    if method != "GET" && p["_host_write"] != json!(true) {
+    };
+    if method != "GET" && !g.write {
         return Err(refused(
             "broker_write_denied",
-            "this command is not declared access=write; brokered writes are only for write commands",
+            "this command is not declared access=write; brokered writes are only for write commands".into(),
         ));
     }
-    let query: Vec<(&str, String)> = match r.get("query") {
+    let query = match rest.get("query") {
         None | Some(Value::Null) => vec![],
         Some(Value::Object(m)) => m
             .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str(),
-                    v.as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| v.to_string()),
-                )
+            .map(|(k, v)| match v {
+                Value::String(x) if e.query.contains(&k.as_str()) => Ok((k.as_str(), x.clone())),
+                Value::Number(x) if e.query.contains(&k.as_str()) => {
+                    Ok((k.as_str(), x.to_string()))
+                }
+                _ => Err(refused(
+                    "broker_invalid_call",
+                    format!("query parameter '{k}' is not allowed here"),
+                )),
             })
-            .collect(),
+            .collect::<Result<_, _>>()?,
         _ => return Err(err("broker_invalid_call", "rest.query must be an object")),
     };
+    let mut got = vec![];
+    if let Some(b) = rest.get("body").filter(|b| !b.is_null()) {
+        leaves(b, "", &mut got);
+    }
+    if let Some(bad) = got.iter().find(|l| !e.body.contains(&l.as_str())) {
+        let name = if bad.is_empty() {
+            "(a bare value)"
+        } else {
+            bad
+        };
+        return Err(refused(
+            "broker_invalid_call",
+            format!("request body field '{name}' is not allowed here"),
+        ));
+    }
+    Ok(query)
+}
+
+/// `host.rest`: one allowlisted Redmine plugin call, under the caller's Connection. A write only for a command declared
+/// `access: write` (the host's `Grant`, not a field the extension sends), which the profile already had to allow before
+/// the program started. Writes are never retried and their result is not verified here.
+fn host_rest(ctx: &Ctx, p: &Value, g: &Grant) -> Result<Value, Error> {
+    let r = &p["rest"];
+    let query = check_rest(g, r)?;
     let own = Ctx {
         profile: ctx.profile.clone(),
         connection: ctx.connection.clone(),
         dry_run: false,
     };
+    let (method, path) = (
+        r["method"].as_str().unwrap_or(""),
+        r["path"].as_str().unwrap_or(""),
+    );
     let data = crate::session::rest_call(&own, method, path, &query, r.get("body").cloned())?;
     Ok(json!({"data": data}))
 }
@@ -1038,8 +1151,8 @@ pub fn execute(req: &Request, ctx: &Ctx, env_profile: Option<&str>) -> Result<Va
                     )
                 })?,
             };
-            let result = run(&dir, command, &args, profile, ctx.dry_run, &mut |p| {
-                host_call(ctx, p)
+            let result = run(&dir, command, &args, profile, ctx.dry_run, &mut |p, g| {
+                host_call(ctx, p, g)
             })?;
             Ok(json!({"command": command, "result": result}))
         }
@@ -1051,25 +1164,6 @@ pub fn execute(req: &Request, ctx: &Ctx, env_profile: Option<&str>) -> Result<Va
 mod tests {
     use super::*;
 
-    #[test]
-    fn rest_allowlist_matches_whole_paths_with_numeric_ids_only() {
-        assert!(rest_allowed("GET", "/issues/12/checklists.json"));
-        assert!(rest_allowed("PUT", "/checklists/7.json"));
-        assert!(rest_allowed("GET", "/tags.json"));
-        assert!(rest_allowed("POST", "/tags/merge.json"));
-        assert!(!rest_allowed("GET", "/tags/merge.json"));
-        assert!(!rest_allowed("GET", "/tags/x.json"));
-        assert!(!rest_allowed("GET", "/issues/x/checklists.json"));
-        assert!(!rest_allowed("GET", "/issues//checklists.json"));
-        assert!(!rest_allowed("GET", "/issues/1/checklists.json/"));
-        assert!(!rest_allowed("DELETE", "/issues/1.json"));
-        assert!(!rest_allowed("PUT", "/checklists/7/done"));
-        assert!(!rest_allowed("PUT", "/helpdesk_tickets/1.json"));
-        assert!(rest_allowed("POST", "/helpdesk/email_note.json"));
-        assert!(!rest_allowed("GET", "/helpdesk/email_note.json"));
-        assert!(!rest_allowed("POST", "/helpdesk/email_note.xml"));
-        assert!(!rest_allowed("GET", "/users/current.json"));
-    }
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1105,6 +1199,149 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.to_string_lossy().into_owned()
+    }
+
+    fn rest(method: &str, path: &str, extra: Value) -> Value {
+        let mut v = json!({"method": method, "path": path});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    fn code(ext: &str, write: bool, r: Value) -> String {
+        let g = Grant { ext, write };
+        check_rest(&g, &r)
+            .map(|_| "ok".into())
+            .unwrap_or_else(|e| e.code)
+    }
+
+    #[test]
+    fn rest_paths_are_bound_to_the_extension_and_to_whole_paths_with_numeric_ids() {
+        let none = json!({});
+        assert_eq!(
+            code(
+                "checklists",
+                false,
+                rest("GET", "/issues/12/checklists.json", none.clone())
+            ),
+            "ok"
+        );
+        assert_eq!(
+            code(
+                "tags",
+                false,
+                rest("GET", "/issues/12/checklists.json", none.clone())
+            ),
+            "broker_call_refused"
+        );
+        assert_eq!(
+            code("acme", false, rest("GET", "/tags.json", none.clone())),
+            "broker_call_refused"
+        );
+        for bad in [
+            "/issues/x/checklists.json",
+            "/issues//checklists.json",
+            "/issues/1/checklists.json/",
+            "/issues/1/checklists.json?x=1",
+            "/issues/1/../users.json",
+            "/issues/%31/checklists.json",
+            "/users/current.json",
+        ] {
+            assert_eq!(
+                code("checklists", false, rest("GET", bad, none.clone())),
+                "broker_call_refused",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            code(
+                "checklists",
+                true,
+                rest("PUT", "/checklists/7/done", none.clone())
+            ),
+            "broker_call_refused"
+        );
+        assert_eq!(
+            code(
+                "helpdesk",
+                true,
+                rest("PUT", "/helpdesk_tickets/1.json", none)
+            ),
+            "broker_call_refused"
+        );
+    }
+
+    #[test]
+    fn rest_writes_need_the_grant_and_a_known_body_and_query() {
+        let reply = json!({"body": {"message": {"issue_id": 1, "content": "hi"}, "attachments": [{"token": "t"}]}});
+        assert_eq!(
+            code(
+                "helpdesk",
+                true,
+                rest("POST", "/helpdesk/email_note.json", reply.clone())
+            ),
+            "ok"
+        );
+        assert_eq!(
+            code(
+                "helpdesk",
+                false,
+                rest("POST", "/helpdesk/email_note.json", reply)
+            ),
+            "broker_write_denied"
+        );
+        for extra in ["to_address", "cc_address", "bcc_address", "from_address"] {
+            let mut m = json!({"issue_id": 1, "content": "hi"});
+            m[extra] = json!("x@example.com");
+            let r = rest(
+                "POST",
+                "/helpdesk/email_note.json",
+                json!({"body": {"message": m}}),
+            );
+            assert_eq!(code("helpdesk", true, r), "broker_invalid_call", "{extra}");
+        }
+        let top = rest(
+            "POST",
+            "/helpdesk/email_note.json",
+            json!({"body": {"message": {"issue_id": 1, "content": "x"}, "issue": {"status_id": 5}}}),
+        );
+        assert_eq!(code("helpdesk", true, top), "broker_invalid_call");
+        assert_eq!(
+            code(
+                "helpdesk",
+                true,
+                rest("POST", "/helpdesk/email_note.json", json!({"body": "x"}))
+            ),
+            "broker_invalid_call"
+        );
+        let ok = rest(
+            "GET",
+            "/helpdesk_tickets/3.json",
+            json!({"query": {"include": "journal_messages"}}),
+        );
+        assert_eq!(code("helpdesk", false, ok), "ok");
+        for q in [
+            json!({"_method": "DELETE"}),
+            json!({"key": "k"}),
+            json!({"include[]": "x"}),
+            json!({"include": {"a": 1}}),
+        ] {
+            let r = rest("GET", "/helpdesk_tickets/3.json", json!({"query": q}));
+            assert_eq!(code("helpdesk", false, r), "broker_invalid_call");
+        }
+        let body = rest("GET", "/tags.json", json!({"body": {"tag": {"name": "x"}}}));
+        assert_eq!(
+            code("tags", false, body),
+            "broker_invalid_call",
+            "a GET carries no body"
+        );
+        let t = rest(
+            "PUT",
+            "/checklists/7.json",
+            json!({"body": {"checklist": {"is_done": true, "position": 1}}}),
+        );
+        assert_eq!(code("checklists", true, t), "broker_invalid_call");
     }
 
     #[test]
@@ -1262,7 +1499,7 @@ mod tests {
     }
 
     fn go(dir: &Path, cmd: &str, args: Value, p: policy::Profile) -> Result<Value, Error> {
-        run(dir, cmd, &args, p, false, &mut |_| {
+        run(dir, cmd, &args, p, false, &mut |_, _| {
             Err(err("broker_unavailable", "none in this test"))
         })
     }
@@ -1327,7 +1564,7 @@ mod tests {
             &json!({}),
             policy::Profile::Operator,
             true,
-            &mut |_| unreachable!(),
+            &mut |_, _| unreachable!(),
         )
         .unwrap();
         assert_eq!(r["dry_run"], true);
@@ -1339,7 +1576,7 @@ mod tests {
             &json!({"who": "x"}),
             policy::Profile::ReadOnly,
             true,
-            &mut |_| Err(err("x", "x")),
+            &mut |_, _| Err(err("x", "x")),
         )
         .unwrap();
         assert_eq!(
@@ -1431,7 +1668,7 @@ mod tests {
             &json!({"id": 7}),
             policy::Profile::ReadOnly,
             false,
-            &mut |p| {
+            &mut |p, _| {
                 seen.push(p["argv"].clone());
                 Ok(json!({"id": 7}))
             },
@@ -1445,7 +1682,7 @@ mod tests {
             &json!({}),
             policy::Profile::Full,
             false,
-            &mut |_| panic!("must not be called"),
+            &mut |_, _| panic!("must not be called"),
         )
         .unwrap();
         assert_eq!(r["attempt"]["error"]["code"], "broker_not_permitted");

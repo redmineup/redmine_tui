@@ -31,7 +31,7 @@ Sources: redmine_6 (6.1.5, Doorkeeper 5.8.2), /Users/bkv/dev/plugins/*, herdr 0.
 ## Tags (redmineup_tags)
 | Finding | Consequence |
 |---|---|
-| `TagsController` has api index/show/create/update/destroy/merge — tag *catalog*, no per-issue endpoint found | Issue tags: LIVE-check whether `tag_list` is accepted in `PUT /issues/:id.json` and returned in `GET /issues/:id.json`. Stage 2 item; manual fallback needed if not. |
+| `TagsController` has api index/show/create/update/destroy/merge — tag *catalog*, no per-issue endpoint found | Issue tags: source-verified (redmineup_tags): `tag_list`/`add_tag_list`/`remove_tag_list` are accepted on `PUT /issues/:id.json`, but no JSON view returns them, so the Tags extension has no per-issue command (needs a core `--tag-list` on `issue update`). Not LIVE-checked. Old note: manual fallback needed if not. |
 
 ## GitLab (redmineup_gitlab)
 | Finding | Consequence |
@@ -52,7 +52,7 @@ Sources: redmine_6 (6.1.5, Doorkeeper 5.8.2), /Users/bkv/dev/plugins/*, herdr 0.
 - `cargo` missing; `rustup` at /opt/homebrew/bin. Need `rustup default stable`. Reviewr pins via rust-toolchain.toml.
 
 ## Open LIVE checks (need a server; read-only GETs only)
-1. Refresh-token behaviour / expiry. 2. Tags on issue API. 3. gitlab MR custom field shape. 4. internal note on helpdesk ticket sends no mail (needs write; skipped for MVP, covered by test later). 5. `agent list` identity after herdr restart.
+1. Refresh-token behaviour / expiry. 2. Tags on issue API (source-verified: write-only, see the Tags section). 3. gitlab MR custom field shape. 4. internal note on helpdesk ticket sends no mail (needs write; skipped for MVP, covered by test later). 5. `agent list` identity after herdr restart.
 
 ## Decisions taken in Stage 1 (Rust)
 - OAuth: confidential client only (client ID + secret), PKCE S256 sent anyway, loopback `http://127.0.0.1:<port>/callback` (default 53682).

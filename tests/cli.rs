@@ -3541,67 +3541,50 @@ fn j_no_raw_credential_reaches_the_extension_in_env_argv_or_stdin() {
 }
 
 #[test]
-fn j_host_rest_reaches_only_allowlisted_plugin_paths_and_writes_only_for_write_commands() {
+fn j_a_write_command_that_dies_tells_the_caller_to_re_read_and_not_retry() {
     let s = with_extension();
-    let o = s.run(&[
-        "ext",
-        "run",
-        "acme.checklist",
-        "--args",
-        r#"{"id":1}"#,
-        "--format",
-        "json",
-    ]);
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(
-        o.json()["data"]["result"]["via_host"]["result"]["data"]["checklist"][0]["subject"],
-        "write tests"
-    );
-    let o = s.run(&["ext", "run", "acme.restsneaky", "--format", "json"]);
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let a = &o.json()["data"]["result"]["attempts"];
-    for (i, code) in [
-        (0, "broker_call_refused"),
-        (1, "broker_write_denied"),
-        (2, "broker_invalid_call"),
-        (3, "broker_invalid_call"),
-        (4, "broker_call_refused"),
-        (5, "broker_write_denied"),
-    ] {
-        assert_eq!(a[i]["error"]["code"], code, "attempt {i}: {a}");
-    }
-    assert!(s.mock().writes().is_empty());
-    let o = s.run(&[
-        "--profile",
-        "readonly",
-        "ext",
-        "run",
-        "acme.toggle",
-        "--args",
-        r#"{"id":7}"#,
-        "--format",
-        "json",
-    ]);
-    assert_ne!(o.code, 0, "a write command needs operator");
-    assert!(s.mock().writes().is_empty());
     let o = s.run(&[
         "--profile",
         "operator",
         "ext",
         "run",
-        "acme.toggle",
-        "--args",
-        r#"{"id":7}"#,
+        "acme.wipecrash",
+        "--format",
+        "json",
+    ]);
+    o.assert_error(14, "extension_crashed");
+    assert!(
+        o.err()["error"]["details"]["action"]
+            .as_str()
+            .unwrap()
+            .contains("re-read")
+    );
+    let o = s.run(&["ext", "run", "acme.crash", "--format", "json"]);
+    o.assert_error(14, "extension_crashed");
+    assert!(o.err()["error"]["details"].get("action").is_none());
+}
+
+#[test]
+fn j_host_rest_is_closed_to_an_extension_without_plugin_paths_and_forged_flags() {
+    let s = with_extension();
+    let o = s.run(&[
+        "--profile",
+        "operator",
+        "ext",
+        "run",
+        "acme.restsneaky",
         "--format",
         "json",
     ]);
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(
-        s.mock()
-            .writes()
-            .iter()
-            .any(|w| w.0 == "PUT" && w.1 == "/checklists/7.json")
-    );
+    let a = &o.json()["data"]["result"]["attempts"];
+    for i in 0..3 {
+        assert_eq!(
+            a[i]["error"]["code"], "broker_call_refused",
+            "attempt {i}: {a}"
+        );
+    }
+    assert!(s.mock().writes().is_empty());
 }
 
 #[test]

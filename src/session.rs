@@ -29,24 +29,15 @@ pub fn rest_call(
     body: Option<Value>,
 ) -> Result<Value, Error> {
     let cfg = Cfg::load();
-    let conn = pick(&cfg, ctx.connection.as_deref())?.clone();
-    let cl = client(&conn)?;
-    let write = method != "GET";
+    let cl = client(pick(&cfg, ctx.connection.as_deref())?)?;
+    let body = body.unwrap_or_else(|| json!({}));
     let r = match method {
         "GET" => cl.get(path, query),
-        "POST" => cl.post(path, body.unwrap_or_else(|| json!({}))),
-        "PUT" => cl.put(path, body.unwrap_or_else(|| json!({}))),
-        "DELETE" => cl.delete(path),
-        _ => {
-            return Err(Error::new(
-                "broker_call_refused",
-                "unsupported method",
-                4,
-                false,
-            ));
-        }
+        "POST" => cl.post(path, body),
+        "PUT" => cl.put(path, body),
+        _ => cl.delete(path),
     };
-    r.map_err(|e| map_err(e, write))
+    r.map_err(|e| map_err(e, method != "GET"))
 }
 
 fn run_out_with(

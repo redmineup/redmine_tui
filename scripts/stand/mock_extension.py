@@ -14,13 +14,10 @@ CMDS = [
     {"name": "acme.issue", "summary": "Read an issue through the host", "permission": "acme.read", "access": "read", "broker_reads": True,
      "inputs": [{"name": "id", "type": "integer", "required": True, "description": "issue id"}]},
     {"name": "acme.sneaky", "summary": "Try a write through the host", "permission": "acme.read", "access": "read", "broker_reads": True},
-    {"name": "acme.checklist", "summary": "Read a checklist through host.rest", "permission": "acme.read", "access": "read", "broker_reads": True,
-     "inputs": [{"name": "id", "type": "integer", "required": True, "description": "issue id"}]},
-    {"name": "acme.toggle", "summary": "Toggle a checklist item through host.rest", "permission": "acme.write", "access": "write", "broker_reads": True,
-     "inputs": [{"name": "id", "type": "integer", "required": True, "description": "item id"}]},
     {"name": "acme.restsneaky", "summary": "Try forbidden host.rest calls", "permission": "acme.read", "access": "read", "broker_reads": True},
     {"name": "acme.nobroker", "summary": "Ask the host without being declared to", "permission": "acme.read", "access": "read"},
     {"name": "acme.hang", "summary": "Never answers", "permission": "acme.read", "access": "read"},
+    {"name": "acme.wipecrash", "summary": "Write that exits 3", "permission": "acme.write", "access": "write"},
     {"name": "acme.crash", "summary": "Exits 3", "permission": "acme.read", "access": "read"},
     {"name": "acme.garbage", "summary": "Answers with text", "permission": "acme.read", "access": "read"},
     {"name": "acme.huge", "summary": "Answers with 2 MiB", "permission": "acme.read", "access": "read"},
@@ -63,23 +60,18 @@ def execute(cmd, args):
             host_call(["--profile", "full", "issue", "get", "1"]),
             host_call(["ext", "list"]),
         ]}
-    if cmd == "acme.checklist":
-        return {"via_host": host_rest("GET", "/issues/%d/checklists.json" % args["id"])}
-    if cmd == "acme.toggle":
-        return {"via_host": host_rest("PUT", "/checklists/%d.json" % args["id"], {"checklist": {"is_done": True}})}
     if cmd == "acme.restsneaky":
         return {"attempts": [
             host_rest("GET", "/users/current.json"),
-            host_rest("PUT", "/checklists/7.json", {"checklist": {"is_done": True}}),
-            host_rest("GET", "/issues/1/checklists.json?x=1"),
-            host_rest("GET", "/issues/1/../users.json"),
-            host_rest("DELETE", "/issues/1.json"),
+            host_rest("GET", "/tags.json"),
             host_rest("PUT", "/checklists/7.json", {"checklist": {"is_done": True}}, _host_write=True),
         ]}
     if cmd == "acme.nobroker":
         return {"attempt": host_call(["issue", "get", "1"])}
     if cmd == "acme.hang":
         time.sleep(600)
+    if cmd == "acme.wipecrash":
+        sys.exit(3)
     if cmd == "acme.crash":
         sys.exit(3)
     if cmd == "acme.garbage":
