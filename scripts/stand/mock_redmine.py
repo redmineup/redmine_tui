@@ -334,7 +334,7 @@ def checklists_route(h, method, path, b):
             if not f.get("subject"): h.send(422, {"errors": ["Subject cannot be blank"]}); return True
             NEXT["checklist"] += 1
             c = {"id": NEXT["checklist"], "issue_id": int(m[1]), "subject": f["subject"], "is_done": bool(f.get("is_done", False)),
-                 "position": int(f.get("position") or max([r["position"] for r in rows] + [0]) + 1), "is_section": bool(f.get("is_section", False))}
+                 "position": max([r["position"] for r in rows] + [0]) + 1, "is_section": False}
             CL[c["id"]] = c; h.send(201, {"checklist": c}); return True
     m = re.match(r"/checklists/(\d+)\.json$", path)
     if m and method in ("GET", "PUT", "DELETE"):
@@ -345,10 +345,10 @@ def checklists_route(h, method, path, b):
         if method == "DELETE": del CL[c["id"]]; h.send(204); return True
         f = b.get("checklist", {})
         if "subject" in f and not f["subject"]: h.send(422, {"errors": ["Subject cannot be blank"]}); return True
-        c.update({k: f[k] for k in ("subject", "is_done", "position", "is_section") if k in f}); h.send(204); return True
+        c.update({k: f[k] for k in ("subject", "is_done") if k in f}); h.send(204); return True
     return False
 # --- end checklists ---
-# --- tags --- (redmineup_tags TagsController: /tags.json, /tags/:id.json, /tags/merge.json; the mock does not model admin-only)
+# --- tags --- (redmineup_tags TagsController: /tags.json, /tags/:id.json; the mock does not model admin-only)
 TAGS = {1: {"name": "backend", "color": "#112233", "count": 3}, 2: {"name": "front", "color": "#445566", "count": 1}, 3: {"name": "frontend", "color": None, "count": 2}}
 TAG_SEQ = [3]
 
@@ -356,7 +356,7 @@ def tag_json(i): return {"id": i, **TAGS[i]}
 
 def tags_route(h, method, p, q, b):
     """True when the request was a /tags one and has been answered."""
-    m = re.match(r"/tags(?:/(\d+|merge))?\.json$", p)
+    m = re.match(r"/tags(?:/(\d+))?\.json$", p)
     if not m: return False
     key = m[1]
     if method == "GET" and key is None:
@@ -368,15 +368,7 @@ def tags_route(h, method, p, q, b):
         if not t.get("name"): h.send(422, {"errors": ["Name cannot be blank"]}); return True
         TAG_SEQ[0] += 1; TAGS[TAG_SEQ[0]] = {"name": t["name"], "color": t.get("color"), "count": 0}
         h.send(201, {"tag": tag_json(TAG_SEQ[0])}); return True
-    if method == "POST" and key == "merge":
-        ids, t = [i for i in (b or {}).get("ids", []) if i in TAGS], (b or {}).get("tag", {})
-        if not ids: h.send(404, {}); return True
-        keep = next((i for i in TAGS if TAGS[i]["name"] == t.get("name")), None)
-        if keep is None: TAG_SEQ[0] += 1; keep = TAG_SEQ[0]; TAGS[keep] = {"name": t["name"], "color": t.get("color"), "count": 0}
-        for i in ids:
-            if i != keep: TAGS[keep]["count"] += TAGS.pop(i)["count"]
-        h.send(200, {"tag": tag_json(keep)}); return True
-    if key is None or key == "merge": return False
+    if key is None: return False
     i = int(key)
     if i not in TAGS: h.send(404, {}); return True
     if method == "GET": h.send(200, {"tag": tag_json(i)}); return True

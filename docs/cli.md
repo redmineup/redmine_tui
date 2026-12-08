@@ -164,51 +164,33 @@ redmine_tui ext list                                                          # 
 
 A read command runs under any profile, a write needs `operator`; the host checks that before it starts the program, with no Credential in its environment, arguments or messages. It is killed at its deadline (default 10 s) and a crash, bad JSON or oversized output is exit 14 with a stable code. If the file changes after registration it is not run (`extension_changed`) until you inspect it and register it again. A command that declared `broker_reads` may ask the host for Redmine reads under your profile; brokered writes do not exist yet. The protocol is documented in [ADR-0013](./adr/0013-extension-protocol.md) and exercised by `scripts/stand/mock_extension.py`.
 
-### Checklists extension
+## Extensions for RedmineUP plugins
 
-`extensions/checklists/checklists` (Python 3, standard library only) drives the RedmineUP plugin redmine_checklists through the host's `host.rest` broker call; it holds no Credential and makes no HTTP request itself.
+`extensions/tags/tags`, `extensions/checklists/checklists` and `extensions/helpdesk/helpdesk` (Python 3, standard library only) are extension executables for the Tags, Checklists and Helpdesk plugins. They reach the Server only through the host (`host.call` with `rest`, ADR-0013 addendum): no Credential, no HTTP of their own. Register each by absolute path:
 
 ```sh
 redmine_tui --profile operator ext register checklists "$PWD/extensions/checklists/checklists"
-redmine_tui ext run checklists.list --args '{"issue_id":40}'            # items by position, sections marked, progress
-redmine_tui --profile operator ext run checklists.done --args '{"id":72}'
-redmine_tui --profile operator ext run checklists.add --args '{"issue_id":40,"subject":"ship it"}'
+redmine_tui commands --resource checklists
+redmine_tui ext run checklists.list --args '{"issue_id":40}'
 ```
 
-`checklists.list` is a read (permission `checklists.read`, any profile). `done`, `undone`, `add` (`subject`, optional `is_section`, `position`), `update` (`id` plus `subject`/`is_section`/`position`) and `delete` are writes (`checklists.write`, `operator`). Every write re-reads the item and reports `verified`. `done`/`undone` send only `is_done` to `PUT /checklists/:id.json`, so the structure is untouched; the Server needs `edit_checklists` for that (the plugin's `/done` action has no API answer, see the compat matrix). Item text is Untrusted content: results name it in `untrusted` (`items[].subject`, `item.subject`).
-### Helpdesk extension
+| Command | Access | What it does | Caveats |
+|---|---|---|---|
+| `tags.list`, `tags.get` | read | Tags with usage counts; one tag | Administrator, except `list` with a `kind` |
+| `tags.create`, `tags.rename` | write | Create a tag; change name and/or color | Administrator; `verified` from a re-read |
+| `tags.delete` | write, destructive | Delete a tag everywhere | Administrator; `verified` when the re-read is `not_found` |
+| `checklists.list` | read | Items by position, sections marked (`kind`), `progress` | Item text is Untrusted content |
+| `checklists.done`, `undone` | write | Set `is_done` only | Server needs `edit_checklists` |
+| `checklists.add`, `update` | write | Append an item; change an item's `subject` | `verified` from a re-read; no position or section control |
+| `checklists.delete` | write, destructive | Delete an item | `verified` when the re-read is `not_found` |
+| `helpdesk.ticket` | read | Customer, source, addresses, Messages (Direction, no bodies) | Not a ticket (or plugin absent): `is_ticket:false`, not an error |
+| `helpdesk.timeline` | read | Journals oldest first, each a `message`, `internal_note` or `change` | Bodies, names and addresses are Untrusted content |
+| `helpdesk.reply_preview` | read | The exact text, the *expected* recipient and a `review` token; sends nothing | The Server picks the recipients |
+| `helpdesk.reply` | write | One `POST /helpdesk/email_note.json` (`message.issue_id/content/status_id`, uploads) | Needs the token of a preview over the same text; returns `accepted:true, verified:false`, read `helpdesk.timeline` to confirm; unanswered is `ambiguous_write`, never retried |
 
-`extensions/helpdesk/helpdesk` (Python 3 standard library only) is the Helpdesk extension for the RedmineUP plugin redmine_contacts_helpdesk. Register it like any extension: `redmine_tui --profile operator ext register helpdesk /abs/path/to/extensions/helpdesk/helpdesk`. It reaches Redmine only through the broker (`host.call`, no credentials, no HTTP of its own).
+Writes need `operator`. Every tags and checklists write re-reads the Server copy and reports `verified`. The `review` token only guards against sending text that was not previewed; it does not prove a person looked at it (`docs/security.md`).
 
-| Command | Access | What it does |
-|---|---|---|
-| `helpdesk.ticket ID` | read | Customer, source, from/to/cc addresses, last response dates and the Messages (Direction, addresses, no bodies) from `GET /helpdesk_tickets/ID.json?include=journal_messages` |
-| `helpdesk.timeline ID` | read | Journals oldest first: a journal with a `journal_message` is a Message (Direction `incoming`/`outgoing` from `is_incoming`), other journals with text are Internal notes, journals without text are changes |
-| `helpdesk.reply_preview ID --content` | read | The Review: exact text, the recipient the Server is expected to use, optional `status_id`/`uploads`, and a `review` token (sha256 over issue, text, status, uploads and recipient). Sends nothing |
-| `helpdesk.reply ID --content --review TOKEN` | write (`operator`) | Sends the Reply: one `POST /helpdesk/email_note.json` with `message[issue_id, content, status_id]` and attachments, only if the token matches a fresh read of the ticket (else `review_mismatch`) |
-
-```sh
-redmine_tui ext run helpdesk.timeline --args '{"id":45997}'
-redmine_tui ext run helpdesk.reply_preview --args '{"id":45997,"content":"Thanks, fixed in 4.6."}'
-redmine_tui --profile operator ext run helpdesk.reply --args '{"id":45997,"content":"Thanks, fixed in 4.6.","review":"<token>"}'
-```
-
-An issue that is not a ticket (or where the plugin is absent or the ticket is not visible) gives `is_ticket: false` and empty data, not an error (ADR-0006). Message bodies, notes, names and addresses are Untrusted content; the result lists their paths in `untrusted`. There are no To/CC/BCC/From inputs: the Server picks the recipients from the Customer (ADR-0003), so the Review shows an *expected* recipient only. A Reply is never retried; if the Server does not answer the error is `ambiguous_write`: read `helpdesk.timeline` before anything else. Internal-note creation is not provided. Run `helpdesk.reply` only after a person has seen the preview text; the token proves the text was previewed, not by whom (see `docs/security.md`).
-### Tags extension
-
-`extensions/tags/tags` (Python 3, stdlib only) is the extension executable for the RedmineUP Tags plugin (`redmineup_tags`). It speaks to the Server only through the host (`host.call` with `rest`, ADR-0013 addendum); it holds no Credential.
-
-```sh
-redmine_tui --profile operator ext register tags "$PWD/extensions/tags/tags"
-redmine_tui ext run tags.list --args '{"kind":"issue","limit":50}'     # tags with usage counts; no kind = all kinds (administrator)
-redmine_tui ext run tags.get --args '{"id":3}'
-redmine_tui --profile operator ext run tags.create --args '{"name":"urgent","color":"#ff0000"}'
-redmine_tui --profile operator ext run tags.rename --args '{"id":3,"name":"hot"}'
-redmine_tui --profile operator ext run tags.merge --args '{"ids":"2,3","name":"frontend"}'   # the other tags are deleted
-redmine_tui --profile operator ext run tags.delete --args '{"id":3}'
-```
-
-`tags.list` and `tags.get` are reads (`tags.read`); `create`, `rename`, `merge` and `delete` are writes (`tags.write`, `operator`; merge and delete are destructive). The plugin requires a Redmine administrator for everything except `tags.list` with a `kind`. Writes re-read the tag afterwards (rename answers 204). Tags on an issue are not available: the plugin's JSON API does not return `tag_list` and the core `issue update` command has no field for it, so there is no command for them. Paths reached: see `REST_ALLOW` in `src/ext.rs`. Tests: `tests/ext_tags.rs`.
+Limits: no issue tags (the plugin has no issue JSON for them); no Helpdesk To/CC/BCC (ADR-0003); no Helpdesk internal-note creation; checklist done needs `edit_checklists` because the plugin's `/done` action is not API-reachable; tags need a Redmine administrator. Tests: `tests/ext_*.rs`.
 
 ## Stands and the gate
 
@@ -216,4 +198,4 @@ redmine_tui --profile operator ext run tags.delete --args '{"id":3}'
 
 ## Not built yet
 
-The Agile extension. Helpdesk Internal-note creation is not provided. Tags on an issue need a core `--tag-list` option on `issue update` and a way to read them.
+The Agile extension. Tags on an issue need a core `--tag-list` option on `issue update` and a way to read them.
