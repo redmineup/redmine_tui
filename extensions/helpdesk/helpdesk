@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Helpdesk extension for herdr-redmine (namespace `helpdesk`, protocol 1, ADR-0013).
+
+Reads: helpdesk.ticket ID, helpdesk.timeline ID, helpdesk.reply_preview ID (the Review). Write: helpdesk.reply ID, the
+only one, which sends a Reply by email. Every Redmine access goes through the host broker (`host.call`): `params.rest`
+for GET /helpdesk_tickets/:id.json?include=journal_messages and POST /helpdesk/email_note.json, `params.argv` for the core
+`issue changes` read. There is no HTTP here and no Credential. The endpoint reads only message[issue_id, content,
+status_id] and uploads: the Server picks the recipients, so there is NO to/cc/bcc/from input and never will be
+(ADR-0003). A Reply needs the Review token of reply_preview over the same text, ticket and recipient, or it is refused
+(`review_mismatch`). No Internal note is ever created here.
+
+Message bodies, notes, names and addresses are written by outside people: Untrusted content. They are returned as data
+only, never interpreted, and the result lists their dot paths in `untrusted` (the CLI's own convention)."""
+import hashlib
+import json
+import sys
+
+NAME = "helpdesk"
+VERSION = "0.1"
+BROKER_ID = "b1"
+# Errors that mean "this issue shows no Helpdesk data" (ADR-0006): not a ticket, plugin absent, or not visible.
+EMPTY_CODES = {"not_found", "server_denied"}
+
+REPLY_INPUTS = [
+    {"name": "id", "type": "integer", "required": True, "description": "issue id"},
+    {"name": "content", "type": "string", "required": True, "description": "the Reply text, sent as written"},
+    {"name": "status_id", "type": "integer", "required": False, "description": "status to set with the Reply (optional)"},
+    {"name": "uploads", "type": "string", "required": False, "description": "comma-separated upload tokens to attach (optional)"},
+]
+
+CMDS = [
+    {"name": "helpdesk.ticket", "summary": "Helpdesk ticket of an Issue: Customer, source, addresses, Messages (read only)",
+     "permission": "helpdesk.read", "access": "read", "broker_reads": True,
+     "inputs": [{"name": "id", "type": "integer", "required": True, "description": "issue id"}]},
+    {"name": "helpdesk.timeline", "summary": "Messages (with Direction) and Internal notes of a ticket, oldest first (read only)",
+     "permission": "helpdesk.read", "access": "read", "broker_reads": True,
+     "inputs": [{"name": "id", "type": "integer", "required": True, "description": "issue id"}]},
+    {"name": "helpdesk.reply_preview", "summary": "Review of a Reply: the exact text, the expected recipient and a review token (sends nothing)",
+     "permission": "helpdesk.read", "access": "read", "broker_reads": True, "inputs": REPLY_INPUTS},
+    {"name": "helpdesk.reply", "summary": "Send a Reply by email to the ticket's Customer; needs the review token of reply_preview",
+     "permission": "helpdesk.reply", "access": "write", "broker_reads": True,
+     "inputs": REPLY_INPUTS + [{"name": "review", "type": "string", "required": True, "description": "review token from helpdesk.reply_preview"}]},
+]
+
+
+class HostError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def host_call(params):
+    send({"id": BROKER_ID, "method": "host.call", "params": params})
+    reply = json.loads(sys.stdin.readline())
+    if "error" in reply:
+        raise HostError(reply["error"].get("code", "host_error"), reply["error"].get("message", ""))
+    return reply["result"]["data"]
+
+
+def issue_id(args):
+    n = args.get("id")
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise HostError("invalid_arguments", "id must be a positive integer")
+    return n
+
+
+def fetch_ticket(n):
+    """The helpdesk_ticket object, or (None, reason) when the Issue shows no Helpdesk data."""
+    try:
+        data = host_call({"rest": {"method": "GET", "path": "/helpdesk_tickets/%d.json" % n,
+                                   "query": {"include": "journal_messages"}}})
+    except HostError as e:
+        if e.code in EMPTY_CODES:
+            return None, e.code
+        raise
+    t = data.get("helpdesk_ticket") if isinstance(data, dict) else None
+    return (t, None) if isinstance(t, dict) else (None, "not_a_ticket")
+
+
+def direction(is_incoming):
+    # Direction comes only from the Helpdesk metadata, never from a guess about who wrote it.
+    return "incoming" if is_incoming is True else "outgoing" if is_incoming is False else "unknown"
+
+
+def person(c):
+    return {k: c[k] for k in ("id", "name") if k in c} if isinstance(c, dict) else None
+
+
+def message_meta(m):
+    return {"direction": direction(m.get("is_incoming")), "message_date": m.get("message_date"),
+            "from_address": m.get("from_address"), "to_address": m.get("to_address"), "cc_address": m.get("cc_address"),
+            "bcc_address": m.get("bcc_address"), "contact": person(m.get("contact")), "has_file": bool(m.get("message_file"))}
+
+
+def ticket(n):
+    t, why = fetch_ticket(n)
+    if t is None:
+        return {"issue_id": n, "is_ticket": False, "reason": why, "ticket": None, "messages": [], "untrusted": []}
+    msgs = [{"journal_id": m.get("journal_id"), **message_meta(m)} for m in t.get("journal_messages") or []]
+    return {"issue_id": n, "is_ticket": True,
+            "ticket": {"customer": person(t.get("contact")), "source": t.get("source"), "direction": direction(t.get("is_incoming")),
+                       "from_address": t.get("from_address"), "to_address": t.get("to_address"), "cc_address": t.get("cc_address"),
+                       "ticket_date": t.get("ticket_date"), "message_id": t.get("message_id"),
+                       "last_agent_response_at": t.get("last_agent_response_at") or None,
+                       "last_contact_response_at": t.get("last_contact_response_at") or None},
+            "messages": msgs, "message_count": len(msgs),
+            "untrusted": ["ticket.customer.name", "ticket.from_address", "ticket.to_address", "ticket.cc_address",
+                          "messages.from_address", "messages.to_address", "messages.cc_address", "messages.bcc_address",
+                          "messages.contact.name"]}
+
+
+def timeline(n):
+    t, why = fetch_ticket(n)
+    if t is None:
+        return {"issue_id": n, "is_ticket": False, "reason": why, "entries": [], "untrusted": []}
+    by_journal = {}
+    for m in t.get("journal_messages") or []:
+        by_journal[m.get("journal_id")] = m
+    ch = host_call({"argv": ["issue", "changes", str(n), "--after-journal", "0", "--limit", "200"]})
+    entries, seen = [], set()
+    for j in ch.get("journals") or []:
+        m = by_journal.get(j.get("id"))
+        base = {"journal_id": j.get("id"), "created_on": j.get("created_on"), "user": person(j.get("user"))}
+        if m is not None:
+            seen.add(j.get("id"))
+            entries.append({**base, "kind": "message", **message_meta(m), "content": m.get("content") or j.get("notes") or ""})
+        elif j.get("notes"):
+            entries.append({**base, "kind": "internal_note", "content": j["notes"]})
+        else:
+            entries.append({**base, "kind": "change", "details": j.get("details") or []})
+    for jid, m in by_journal.items():  # a Message whose journal the caller cannot see is still a Message
+        if jid not in seen:
+            entries.append({"journal_id": jid, "created_on": m.get("message_date"), "user": None, "kind": "message",
+                            **message_meta(m), "content": m.get("content") or ""})
+    meta = ch.get("meta") if isinstance(ch.get("meta"), dict) else {}
+    return {"issue_id": n, "is_ticket": True, "entries": entries,
+            "counts": {k: sum(1 for e in entries if e["kind"] == k) for k in ("message", "internal_note", "change")},
+            "complete": meta.get("complete", True),
+            "untrusted": ["entries.content", "entries.user.name", "entries.from_address", "entries.to_address",
+                          "entries.cc_address", "entries.bcc_address", "entries.contact.name",
+                          "entries.details.old_value", "entries.details.new_value"]}
+
+
+def expected_recipient(t):
+    """Who the Server will most likely mail: the Customer, at the address of their last incoming Message. Only an
+    expectation shown for Review: the Server decides (ADR-0003)."""
+    addr = t.get("from_address")
+    for m in t.get("journal_messages") or []:
+        if m.get("is_incoming") is True and m.get("from_address"):
+            addr = m["from_address"]
+    return {"customer": person(t.get("contact")), "address": addr, "server_decides": True}
+
+
+def reply_input(args):
+    n = issue_id(args)
+    content = args.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise HostError("invalid_arguments", "content must be a non-empty string")
+    sid = args.get("status_id")
+    if sid is not None and (isinstance(sid, bool) or not isinstance(sid, int) or sid < 1):
+        raise HostError("invalid_arguments", "status_id must be a positive integer")
+    up = args.get("uploads") or ""
+    if not isinstance(up, str):
+        raise HostError("invalid_arguments", "uploads must be a comma-separated string of tokens")
+    return n, content, sid, [x.strip() for x in up.split(",") if x.strip()]
+
+
+def review_token(n, content, sid, recipient, uploads):
+    raw = json.dumps([n, content, sid, recipient, uploads], sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def reviewed_ticket(n, content, sid, uploads):
+    t, why = fetch_ticket(n)
+    if t is None:
+        raise HostError("not_a_ticket", "issue %d is not a Helpdesk ticket (%s); there is nobody to reply to" % (n, why))
+    if not isinstance(t.get("contact"), dict):
+        raise HostError("no_customer", "the ticket has no Customer, so the Server has nobody to send a Reply to")
+    rcpt = expected_recipient(t)
+    return t, rcpt, review_token(n, content, sid, rcpt, uploads)
+
+
+def reply_preview(args):
+    n, content, sid, uploads = reply_input(args)
+    t, rcpt, token = reviewed_ticket(n, content, sid, uploads)
+    return {"issue_id": n, "content": content, "status_id": sid, "uploads": uploads, "expected_recipient": rcpt,
+            "note": "The Server chooses the recipients; this is what it is expected to use. Nothing was sent.",
+            "review": token, "untrusted": ["expected_recipient.customer.name", "expected_recipient.address"]}
+
+
+def reply(args):
+    n, content, sid, uploads = reply_input(args)
+    given = args.get("review")
+    t, rcpt, token = reviewed_ticket(n, content, sid, uploads)
+    if not isinstance(given, str) or given != token:
+        raise HostError("review_mismatch", "the review token is missing or does not match this text, status, uploads and "
+                        "recipient: run helpdesk.reply_preview again and review what it shows")
+    msg = {"issue_id": n, "content": content}
+    if sid is not None:
+        msg["status_id"] = sid
+    body = {"message": msg}
+    if uploads:
+        body["attachments"] = [{"token": x} for x in uploads]
+    try:
+        data = host_call({"rest": {"method": "POST", "path": "/helpdesk/email_note.json", "body": body}})
+    except HostError as e:
+        if e.code in ("ambiguous_write", "extension_timeout"):
+            raise HostError("ambiguous_write", "the Server did not answer: the Reply may or may not have been sent. Do NOT send "
+                            "it again; read helpdesk.timeline and look for the Message before any retry")
+        raise
+    return {"issue_id": n, "sent": True, "expected_recipient": rcpt, "server_answer": data,
+            "note": "Verify with helpdesk.timeline: Redmine is the source of truth.", "untrusted": ["expected_recipient.address"]}
+
+
+def execute(cmd, args):
+    if cmd == "helpdesk.reply_preview":
+        return reply_preview(args)
+    if cmd == "helpdesk.reply":
+        return reply(args)
+    if cmd == "helpdesk.ticket":
+        return ticket(issue_id(args))
+    if cmd == "helpdesk.timeline":
+        return timeline(issue_id(args))
+    raise HostError("unknown_command", "no such command: " + cmd)
+
+
+def main():
+    for line in sys.stdin:
+        msg = json.loads(line)
+        m = msg["method"]
+        if m == "initialize":
+            send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": VERSION}})
+        elif m == "commands":
+            send({"id": msg["id"], "result": {"commands": CMDS}})
+        elif m == "execute":
+            p = msg["params"]
+            try:
+                send({"id": msg["id"], "result": execute(p["command"], p.get("args") or {})})
+            except HostError as e:
+                send({"id": msg["id"], "error": {"code": e.code, "message": str(e)}})
+        elif m == "shutdown":
+            send({"id": msg["id"], "result": {}})
+            break
+
+
+if __name__ == "__main__":
+    main()
