@@ -371,6 +371,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"time_entries": rows[off:off + lim], "total_count": len(rows), "offset": off, "limit": lim})
         m = re.match(r"/time_entries/(\d+)\.json", p)
         if m: return self.send(200, {"time_entry": TIME[int(m[1])]}) if int(m[1]) in TIME else self.send(404, {})
+        m = re.match(r"/issues/(\d+)/checklists\.json", p)
+        if m: return self.send(200, {"checklist": [{"id": 7, "subject": "write tests", "is_done": False, "position": 1, "is_section": False}]})
         m = re.match(r"/issues/(\d+)/relations\.json", p)
         if m: return self.send(200, {"relations": ISSUES.get(int(m[1]), {}).get("relations", [])})
         m = re.match(r"/relations/(\d+)\.json", p)
@@ -493,6 +495,7 @@ class H(BaseHTTPRequestHandler):
         b = self.body(); LOG.append(("PUT", self.path, b))
         if "/issues/900" in self.path: return self.close_connection_without_reply()
         if not self.auth_ok(): return
+        if re.match(r"/checklists/\d+/done$", self.path): return self.send(200, {})
         m = re.match(r"/projects/([\w-]+)/wiki/([^/]+)\.json", self.path)
         if m:
             pr = project_of(m[1])

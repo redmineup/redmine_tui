@@ -19,6 +19,36 @@ pub fn run_paged(req: &Request, ctx: &Ctx) -> Result<(Value, Option<usize>), Err
     run_out_with(req, ctx, &mut Cfg::load(), env.as_deref())
 }
 
+/// One Redmine REST call for the extension broker, under the caller's Connection. The path was already checked against
+/// the broker allowlist; the policy for writes was checked before the extension started.
+pub fn rest_call(
+    ctx: &Ctx,
+    method: &str,
+    path: &str,
+    query: &[(&str, String)],
+    body: Option<Value>,
+) -> Result<Value, Error> {
+    let cfg = Cfg::load();
+    let conn = pick(&cfg, ctx.connection.as_deref())?.clone();
+    let cl = client(&conn)?;
+    let write = method != "GET";
+    let r = match method {
+        "GET" => cl.get(path, query),
+        "POST" => cl.post(path, body.unwrap_or_else(|| json!({}))),
+        "PUT" => cl.put(path, body.unwrap_or_else(|| json!({}))),
+        "DELETE" => cl.delete(path),
+        _ => {
+            return Err(Error::new(
+                "broker_call_refused",
+                "unsupported method",
+                4,
+                false,
+            ));
+        }
+    };
+    r.map_err(|e| map_err(e, write))
+}
+
 fn run_out_with(
     req: &Request,
     ctx: &Ctx,

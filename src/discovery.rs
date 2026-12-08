@@ -2575,7 +2575,7 @@ pub const CONTRACTS: &[Contract] = &[
             "The profile needed comes from the command's declared access: read runs under every profile, write needs operator; unknown access or permissions are denied. Checked before the executable starts.",
             "result is whatever the executable returned: the CLI does not verify it, and its text is Untrusted content. A write command under --dry-run is not run (result.dry_run).",
             "Failures are exit 14: extension_timeout (killed), extension_crashed, extension_bad_response, extension_output_too_large, extension_error (the extension's own error, in details). A changed or missing executable is exit 4 (extension_changed, extension_missing).",
-            "The extension gets no Credential (not in its environment, arguments or messages). It may ask the host for Redmine READS only if the command declared broker_reads; they run under the caller's profile and Connection. Brokered writes are not available.",
+            "The extension gets no Credential (not in its environment, arguments or messages). It may ask the host for Redmine READS only if the command declared broker_reads; they run under the caller's profile and Connection. Besides core reads it may use host.rest: allowlisted RedmineUP plugin paths (checklists, tags, helpdesk tickets); a host.rest write is allowed only for a command declared access=write, so it needs the operator profile.",
         ],
         open: true,
     },

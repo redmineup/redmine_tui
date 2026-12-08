@@ -706,7 +706,9 @@ pub fn run(
     initialize(&mut s, &e.name)?;
     let mut gate = |p: &Value| {
         if c.broker_reads {
-            broker(p)
+            let mut q = p.clone();
+            q["_host_write"] = json!(c.access == "write");
+            broker(&q)
         } else {
             Err(Error::new(
                 "broker_not_permitted",
@@ -843,6 +845,9 @@ pub fn discover(req: &Request, dir: &Path) -> Result<Value, Error> {
 /// command typed by the caller; no profile or Connection choice, no write, no recursion. The extension only ever sees data.
 fn host_call(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
     let refused = |code: &str, msg: &str| Error::new(code, msg, 4, false);
+    if p.get("rest").is_some() {
+        return host_rest(ctx, p);
+    }
     let argv: Option<Vec<String>> = p["argv"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -900,6 +905,99 @@ fn host_call(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
     Ok(json!({"data": data, "total": total}))
 }
 
+/// Paths of RedmineUP plugins an extension may reach through `host.rest`: `:id` is a decimal number, everything else is
+/// literal. Nothing else is reachable, so a registered program cannot use the broker as a generic Redmine client.
+const REST_ALLOW: &[(&str, &str)] = &[
+    ("GET", "/issues/:id/checklists.json"),
+    ("GET", "/checklists/:id.json"),
+    ("POST", "/issues/:id/checklists.json"),
+    ("PUT", "/checklists/:id.json"),
+    ("PUT", "/checklists/:id/done"),
+    ("DELETE", "/checklists/:id.json"),
+    ("GET", "/tags.json"),
+    ("GET", "/tags/:id.json"),
+    ("POST", "/tags.json"),
+    ("PUT", "/tags/:id.json"),
+    ("DELETE", "/tags/:id.json"),
+    ("GET", "/helpdesk_tickets/:id.json"),
+];
+
+fn rest_allowed(method: &str, path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    REST_ALLOW.iter().any(|(m, pat)| {
+        let ps: Vec<&str> = pat.split('/').collect();
+        *m == method
+            && ps.len() == segs.len()
+            && ps
+                .iter()
+                .zip(&segs)
+                .all(|(a, b)| match a.strip_prefix(":id") {
+                    Some(rest) => {
+                        let n = b.strip_suffix(rest).unwrap_or("");
+                        !n.is_empty()
+                            && n.len() <= 12
+                            && n.bytes().all(|c| c.is_ascii_digit())
+                            && b.ends_with(rest)
+                    }
+                    None => a == b,
+                })
+    })
+}
+
+/// `host.rest`: one allowlisted Redmine plugin call. Reads for any command that declared `broker_reads`; a write only for a
+/// command declared `access: write` (the host injects `_host_write`, an extension cannot set it), which the profile already
+/// had to allow before the program started. Writes are never retried and their result is not verified here.
+fn host_rest(ctx: &Ctx, p: &Value) -> Result<Value, Error> {
+    let refused = |code: &str, msg: &str| Error::new(code, msg, 4, false);
+    let r = &p["rest"];
+    let (Some(method), Some(path)) = (r["method"].as_str(), r["path"].as_str()) else {
+        return Err(err(
+            "broker_invalid_call",
+            "host.rest needs rest.method and rest.path",
+        ));
+    };
+    if path.contains(['?', '#', '%', '\\']) || path.contains("..") || path.contains("//") {
+        return Err(err(
+            "broker_invalid_call",
+            "rest.path must be a plain path; put parameters in rest.query",
+        ));
+    }
+    if !rest_allowed(method, path) {
+        return Err(refused(
+            "broker_call_refused",
+            &format!("{method} {path} is not a path extensions may reach"),
+        ));
+    }
+    if method != "GET" && p["_host_write"] != json!(true) {
+        return Err(refused(
+            "broker_write_denied",
+            "this command is not declared access=write; brokered writes are only for write commands",
+        ));
+    }
+    let query: Vec<(&str, String)> = match r.get("query") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Object(m)) => m
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str(),
+                    v.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| v.to_string()),
+                )
+            })
+            .collect(),
+        _ => return Err(err("broker_invalid_call", "rest.query must be an object")),
+    };
+    let own = Ctx {
+        profile: ctx.profile.clone(),
+        connection: ctx.connection.clone(),
+        dry_run: false,
+    };
+    let data = crate::session::rest_call(&own, method, path, &query, r.get("body").cloned())?;
+    Ok(json!({"data": data}))
+}
+
 /// Entry for every `ext` request (called by `session` before the generic dispatch).
 pub fn execute(req: &Request, ctx: &Ctx, env_profile: Option<&str>) -> Result<Value, Error> {
     let profile = policy::resolve(ctx.profile.as_deref(), env_profile)?;
@@ -951,6 +1049,19 @@ pub fn execute(req: &Request, ctx: &Ctx, env_profile: Option<&str>) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_allowlist_matches_whole_paths_with_numeric_ids_only() {
+        assert!(rest_allowed("GET", "/issues/12/checklists.json"));
+        assert!(rest_allowed("PUT", "/checklists/7/done"));
+        assert!(rest_allowed("GET", "/tags.json"));
+        assert!(!rest_allowed("GET", "/issues/x/checklists.json"));
+        assert!(!rest_allowed("GET", "/issues//checklists.json"));
+        assert!(!rest_allowed("GET", "/issues/1/checklists.json/"));
+        assert!(!rest_allowed("DELETE", "/issues/1.json"));
+        assert!(!rest_allowed("PUT", "/helpdesk_tickets/1.json"));
+        assert!(!rest_allowed("GET", "/users/current.json"));
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
