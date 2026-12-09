@@ -2,6 +2,10 @@
 name = "redmine_tui"
 version = "0.1.0"
 edition = "2024"
+description = "Terminal UI and CLI for Redmine, with a permission policy for coding agents"
+license = "MIT"
+repository = "https://github.com/redmineup/redmine_tui"
+homepage = "https://www.redmineup.com"
 
 [[bin]]
 name = "redmine_tui"

@@ -1,4 +1,18 @@
+<p align="center">
+  <a href="https://www.redmineup.com/?utm_source=github&utm_medium=readme&utm_campaign=redmine_tui">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/redmineup-logo-light.svg">
+      <img alt="RedmineUP" src="assets/redmineup-logo-dark.svg" width="180">
+    </picture>
+  </a>
+</p>
+
 # redmine_tui
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+
+A terminal UI and CLI for [Redmine](https://www.redmine.org), made by [RedmineUP](https://www.redmineup.com/?utm_source=github&utm_medium=readme&utm_campaign=redmine_tui). Browse and update issues from the terminal, and let coding agents read and change them under a permission policy.
 
 One Rust binary, `redmine_tui`, that is both:
 
@@ -72,9 +86,13 @@ scripts/stand/shell.sh               # interactive shell against the mock
 
 A change is done when fmt, clippy, `cargo test`, `smoke.py` pass and `bin/` is rebuilt. A git pre-commit hook runs clippy and the tests: enable it with `git config core.hooksPath .githooks`.
 
-## CI
+## Contributing
 
-There is no CI: everything is tested locally with `scripts/stand/p2-gate.sh`.
+Issues and pull requests are welcome: see [CONTRIBUTING.md](./CONTRIBUTING.md). There is no hosted CI yet; everything is tested locally with `scripts/stand/p2-gate.sh`.
+
+## License
+
+[MIT](./LICENSE) © [RedmineUP](https://www.redmineup.com/?utm_source=github&utm_medium=readme&utm_campaign=redmine_tui)
 
 ## Layout
 
