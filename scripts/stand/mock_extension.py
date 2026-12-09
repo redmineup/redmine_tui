@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock extension executable for the herdr-redmine extension protocol v1 (ADR-0013). Used by tests/cli.rs and p1-6.sh.
+"""Mock extension executable for the redmine_tui extension protocol v1 (ADR-0013). Used by tests/cli.rs and p1-6.sh.
 One JSON object per line on stdin and stdout. The `acme.*` commands each exercise one host behaviour."""
 import json
 import os

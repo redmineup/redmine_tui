@@ -8,17 +8,17 @@ printf '#!/bin/sh\nexec "%s" "$@"\n' "$BIN" >"$BINDIR/redmine"
 chmod +x "$BINDIR/redmine"
 trap 'stand_stop; rm -rf "$BINDIR"' EXIT
 export PATH="$BINDIR:$PATH"
-export HERDR_REDMINE_PROFILE="${HERDR_REDMINE_PROFILE:-readonly}"
+export REDMINE_TUI_PROFILE="${REDMINE_TUI_PROFILE:-readonly}"
 export PS1='(redmine-stand) \w $ '
 cat <<EOF
 
-Mock Redmine is running on 127.0.0.1:$PORT (connection "stand", API key in a file store (HERDR_REDMINE_SECRET_FILE), profile $HERDR_REDMINE_PROFILE).
+Mock Redmine is running on 127.0.0.1:$PORT (connection "stand", API key in a file store (REDMINE_TUI_SECRET_FILE), profile $REDMINE_TUI_PROFILE).
 Try:
   redmine commands --resource issue
   redmine issue list --project Alpha --status open --assignee @me --fields id,subject,status --format compact
   redmine issue get 4 --section notes --last 5
   redmine search all printer
-Writes (default profile is readonly; pick one per call or export HERDR_REDMINE_PROFILE=developer):
+Writes (default profile is readonly; pick one per call or export REDMINE_TUI_PROFILE=developer):
   redmine --profile developer issue update 1 --status Resolved --assignee @me
   redmine --profile developer issue create --project alpha --subject "Try it" --tracker Feature
   redmine --profile developer issue note add 4 "hello" --private

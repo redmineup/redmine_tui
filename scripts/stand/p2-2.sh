@@ -26,7 +26,7 @@ sys.path.insert(0, stand_dir)
 from vt import screen
 out_dir = f"{w}/out"
 for f in os.listdir(out_dir): os.remove(f"{out_dir}/{f}")
-env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") or k in ("HERDR_PLUGIN_CONFIG_DIR", "HERDR_REDMINE_SECRET_FILE")}
+env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") or k in ("REDMINE_TUI_CONFIG_DIR", "REDMINE_TUI_SECRET_FILE")}
 env.update(TERM="xterm-256color", PATH=f"{w}/bin:{os.environ['PATH']}")
 if mode == "herdr": env.update(HERDR_PANE_ID="p1", HERDR_WORKSPACE_ID="w1", HERDR_BIN_PATH=f"{w}/bin/herdr")
 pid, fd = pty.fork()

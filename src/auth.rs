@@ -179,7 +179,7 @@ fn loopback_code(l: &TcpListener, cancel: &AtomicBool, state: Option<&str>) -> R
         }
         match q.get("code") {
             Some(code) => {
-                reply(&mut s, "200 OK", "herdr-redmine: authorized");
+                reply(&mut s, "200 OK", "redmine_tui: authorized");
                 return Ok(code.clone());
             }
             None => reply(&mut s, "400 Bad Request", "Missing code"),

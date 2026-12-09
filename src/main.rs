@@ -33,7 +33,7 @@ fn main() {
         cli::Route::Action(name) => std::process::exit(action(&name)),
         cli::Route::StoreSecret(conn, kind) => {
             // secret on stdin, never argv
-            if let Err(e) = policy::check_store_secret(std::env::var("HERDR_REDMINE_PROFILE").ok().as_deref()) {
+            if let Err(e) = policy::check_store_secret(std::env::var("REDMINE_TUI_PROFILE").ok().as_deref()) {
                 eprintln!("{}", e.message);
                 std::process::exit(e.exit_code())
             }
@@ -48,9 +48,6 @@ fn main() {
         cli::Route::Usage(e) => e.exit(),
         cli::Route::Tui => {
             let herdr = herdr_env::detect();
-            if !herdr {
-                cfg::set_standalone();
-            }
             let term = ratatui::init();
             let mut app = app::App::new(term, herdr);
             app.run();

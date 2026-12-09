@@ -5,7 +5,7 @@ One Rust binary, `redmine_tui`, that is both:
 * a terminal UI (no arguments) to browse Redmine issues, reply, change status, and hand an issue to a coding agent in another Herdr pane;
 * a CLI (`redmine_tui <resource> <operation>`) that agents and scripts use to read and change issues, with a policy profile (`readonly` by default) and untrusted-content marking.
 
-It is also a Herdr plugin (`herdr-plugin.toml`, id `bkv.redmine`), but works standalone: without Herdr the agent features are hidden.
+The TUI and the CLI are the product and share one config. Running as a Herdr plugin (`herdr-plugin.toml`, id `bkv.redmine`) is optional: without Herdr the agent features are hidden.
 
 Terms (Server, Connection, Association, Context, Refusal, ...) are defined in [GLOSSARY.md](./GLOSSARY.md). Agent instructions for working on this repository: [AGENTS.md](./AGENTS.md).
 
@@ -34,16 +34,16 @@ CLI reference: [docs/cli.md](./docs/cli.md) (walkthrough), [docs/cli-contract.md
 
 | What | Where |
 |---|---|
-| Config dir | `$HERDR_PLUGIN_CONFIG_DIR`, else (inside Herdr and for the CLI) `herdr plugin config-dir bkv.redmine`, else `~/.config/herdr-redmine`. The standalone TUI never asks `herdr` |
+| Config dir | `$REDMINE_TUI_CONFIG_DIR`, else `~/.config/redmine-tui`: the same for the TUI, the CLI and agents, in and out of Herdr. Herdr is never asked, and its own `HERDR_PLUGIN_CONFIG_DIR` is ignored |
 | Connections and UI settings | `<config dir>/config.toml` (`[[connection]]`: name, url, auth `oauth`\|`apikey`, client_id, scopes, port, allow_http, oob, passive; plus `active`, `split`, `text_format`, ...) |
 | Associations (issue <-> agent session) | `<config dir>/state.db` (SQLite, local only) |
-| Secrets (API key, OAuth client secret, tokens) | OS keyring, service `herdr-redmine`, account `<connection>:<kind>` (`api_key`, `client_secret`, `tokens`) |
-| Secrets without a keyring (CI, containers, tests) | `HERDR_REDMINE_SECRET_FILE=<path>`: a 0600 JSON file used instead of the keyring |
+| Secrets (API key, OAuth client secret, tokens) | OS keyring, service `redmine-tui` (the older `herdr-redmine` is still read), account `<connection>:<kind>` (`api_key`, `client_secret`, `tokens`) |
+| Secrets without a keyring (CI, containers, tests) | `REDMINE_TUI_SECRET_FILE=<path>`: a 0600 JSON file used instead of the keyring |
 | Secrets from the environment | `REDMINE_API_KEY_<NAME>`, `REDMINE_OAUTH_CLIENT_SECRET_<NAME>`, `REDMINE_OAUTH_TOKENS_<NAME>`; a non-empty variable wins and never falls back. `REDMINE_URL` (+ `REDMINE_API_KEY`) defines an env-only Connection `env` |
 
 Store a secret without putting it in argv: `printf %s "$KEY" | redmine_tui --store-secret <connection> api_key`.
 
-Herdr sets `HERDR_PLUGIN_CONFIG_DIR`, `HERDR_WORKSPACE_ID`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`. `HERDR_REDMINE_PROFILE` (or `--profile`) picks the policy profile: `readonly` (default), `developer`, `operator`, `full`.
+Herdr sets `HERDR_WORKSPACE_ID`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`. `REDMINE_TUI_PROFILE` (or `--profile`) picks the policy profile: `readonly` (default), `developer`, `operator`, `full`.
 
 ## Authentication
 
@@ -59,7 +59,7 @@ Details: [ADR-0002](./docs/adr/0002-confidential-oauth-only.md), [ADR-0015](./do
 
 ## Test
 
-macOS-only tests (`tests/cli.rs`) and the stands run the real binary against a mock Redmine (`scripts/stand/mock_redmine.py`, needs `python3`). Secrets in tests go to a per-run file store; the OS keychain is never touched (the one keychain test is `#[ignore]`d). Never run the binary without `HERDR_PLUGIN_CONFIG_DIR` pointing to a throwaway dir in experiments: it would use your real Connections.
+macOS-only tests (`tests/cli.rs`) and the stands run the real binary against a mock Redmine (`scripts/stand/mock_redmine.py`, needs `python3`). Secrets in tests go to a per-run file store; the OS keychain is never touched (the one keychain test is `#[ignore]`d). Never run the binary without `REDMINE_TUI_CONFIG_DIR` pointing to a throwaway dir in experiments: it would use your real Connections.
 
 ```sh
 cargo test                           # unit tests + tests/cli.rs (macOS)

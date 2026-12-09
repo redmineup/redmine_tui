@@ -55,8 +55,8 @@ class Stand:
         with open(os.path.join(self.dir, "config.toml"), "w") as f:
             f.write(f'active = "{self.name}"\npage_size = 25\n[[connection]]\nname = "{self.name}"\n'
                     f'url = "http://127.0.0.1:{self.port}"\nauth = "apikey"\nallow_http = true\n')
-        self.env = dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=self.dir, HERDR_REDMINE_SECRET_FILE=os.path.join(self.dir, "secrets.json"))
-        self.env.pop("HERDR_REDMINE_PROFILE", None)
+        self.env = dict(os.environ, REDMINE_TUI_CONFIG_DIR=self.dir, REDMINE_TUI_SECRET_FILE=os.path.join(self.dir, "secrets.json"))
+        self.env.pop("REDMINE_TUI_PROFILE", None)
         subprocess.run([self.bin, "--store-secret", self.name, "api_key"], input=KEY, text=True, env=self.env, check=True)
 
     def close(self):

@@ -549,7 +549,10 @@ impl App {
 
     fn start_login(&mut self, name: &str) {
         let Some(conn) = self.cfg.conn(name).cloned() else { return };
-        let secret = cfg::secret_get(name, "client_secret");
+        let secret = cfg::credential(name, "client_secret").map(|(s, _)| s);
+        if conn.auth == "oauth" && secret.is_none() {
+            return self.fail("no client secret stored for this Connection: Redmine OAuth applications are confidential, so the token exchange would be refused. Edit the Connection and enter the Secret from the application page");
+        }
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();

@@ -2,7 +2,7 @@
 # Stand for #46273 P2-3: credentials from the environment and OAuth login/refresh/logout from the CLI. Run: scripts/stand/p2-3.sh
 # Everything runs against the mock Redmine (scripts/stand/mock_redmine.py), which now speaks the OAuth endpoints (authorize,
 # token with PKCE S256, rotating refresh tokens). The browser step is scripted with curl. NOT verified against a real
-# Redmine 6.1 server. Secrets live in a file store inside a throwaway dir (HERDR_REDMINE_SECRET_FILE); the OS keychain is never touched.
+# Redmine 6.1 server. Secrets live in a file store inside a throwaway dir (REDMINE_TUI_SECRET_FILE); the OS keychain is never touched.
 . "$(dirname "$0")/lib.sh"
 stand_start
 LOG="$(mktemp)"            # every byte the commands printed; grepped for secrets at the end
@@ -18,10 +18,10 @@ expect_rc() { [ "$RC" -eq "$1" ] && ok "$2 (exit $1)" || fail "$2 (exit $RC, wan
 expect_has() { has "$1" && ok "$2" || fail "$2 (missing: $1)"; }
 free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 mock() { curl -s "http://127.0.0.1:$PORT$1"; }
-secrets_file_values() { python3 -I -c 'import json,sys; [print(v) for k,v in json.load(open(sys.argv[1])).items() if k.endswith((":tokens"))]' "$HERDR_REDMINE_SECRET_FILE" 2>/dev/null; }
+secrets_file_values() { python3 -I -c 'import json,sys; [print(v) for k,v in json.load(open(sys.argv[1])).items() if k.endswith((":tokens"))]' "$REDMINE_TUI_SECRET_FILE" 2>/dev/null; }
 
 echo; echo "=== 1. API key from the environment, empty secret store"
-rm -f "$HERDR_REDMINE_SECRET_FILE"
+rm -f "$REDMINE_TUI_SECRET_FILE"
 run "$BIN" auth status --format json
 expect_has '"state":"missing"' "no variable, no stored key: credentials missing"
 expect_has 'REDMINE_API_KEY_STAND' "the message names the per-Connection variable"
@@ -42,7 +42,7 @@ expect_has 'HTTPS required' "plain http without REDMINE_ALLOW_HTTP=1 is refused"
 
 echo; echo "=== 2. OAuth against the mock: login (headless), status, use"
 CBPORT="$(free_port)"
-printf '[[connection]]\nname = "oauth"\nurl = "http://127.0.0.1:%s"\nauth = "oauth"\nclient_id = "cid"\nscopes = "view_issues"\nport = %s\nallow_http = true\n' "$PORT" "$CBPORT" >>"$HERDR_PLUGIN_CONFIG_DIR/config.toml"
+printf '[[connection]]\nname = "oauth"\nurl = "http://127.0.0.1:%s"\nauth = "oauth"\nclient_id = "cid"\nscopes = "view_issues"\nport = %s\nallow_http = true\n' "$PORT" "$CBPORT" >>"$REDMINE_TUI_CONFIG_DIR/config.toml"
 export REDMINE_OAUTH_CLIENT_SECRET_OAUTH="$CS"
 run "$BIN" --connection oauth auth status --format json
 expect_has '"state":"missing"' "before login: no tokens"
@@ -107,8 +107,8 @@ expect_rc 4 "default profile (readonly): login denied"
 expect_has policy_denied "policy_denied"
 run "$BIN" --profile readonly --connection oauth auth logout
 expect_rc 4 "readonly: logout denied"
-run env HERDR_REDMINE_PROFILE=readonly "$BIN" --connection oauth auth login --no-browser
-expect_rc 4 "HERDR_REDMINE_PROFILE=readonly: login denied"
+run env REDMINE_TUI_PROFILE=readonly "$BIN" --connection oauth auth login --no-browser
+expect_rc 4 "REDMINE_TUI_PROFILE=readonly: login denied"
 [ "$(mock /__oauth | J)" = "$GR" ] && ok "the Server saw no OAuth request from the denied commands" || fail "a denied command reached the Server"
 run "$BIN" --connection oauth auth status --format json
 expect_rc 0 "auth status stays available to readonly"
@@ -116,7 +116,7 @@ expect_rc 0 "auth status stays available to readonly"
 echo; echo "=== 7. Redmine < 6.1 (no /oauth routes) and an API-key Connection"
 M2LOG="$(mktemp)"; MOCK_NO_OAUTH=1 python3 -I "$STAND_DIR/mock_redmine.py" >"$M2LOG" & M2=$!
 for _ in $(seq 50); do P2="$(sed -n 's/^PORT=//p' "$M2LOG")"; [ -n "$P2" ] && break; sleep 0.1; done
-printf '[[connection]]\nname = "old"\nurl = "http://127.0.0.1:%s"\nauth = "oauth"\nclient_id = "cid"\nport = %s\nallow_http = true\n' "$P2" "$(free_port)" >>"$HERDR_PLUGIN_CONFIG_DIR/config.toml"
+printf '[[connection]]\nname = "old"\nurl = "http://127.0.0.1:%s"\nauth = "oauth"\nclient_id = "cid"\nport = %s\nallow_http = true\n' "$P2" "$(free_port)" >>"$REDMINE_TUI_CONFIG_DIR/config.toml"
 run env REDMINE_OAUTH_CLIENT_SECRET_OLD="$CS" "$BIN" --profile operator --connection old auth login --no-browser
 kill "$M2" 2>/dev/null
 expect_rc 10 "oauth_unsupported"

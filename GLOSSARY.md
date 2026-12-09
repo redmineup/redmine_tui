@@ -1,4 +1,4 @@
-# herdr-redmine
+# redmine_tui
 
 A Herdr plugin that lets a developer browse and work Redmine issues from a terminal workspace and hand them to coding agents, without ever giving the agents Redmine access.
 
@@ -27,7 +27,7 @@ A Redmine permission name that an OAuth application may use on the user's behalf
 _Avoid_: role, access level
 
 **Credential**:
-Any secret that proves identity to a Server (API key, client secret, access/refresh token); read from a per-Connection environment variable first, else kept in the operating system's credential store (or the opt-in `HERDR_REDMINE_SECRET_FILE` store on a host without one), and never shown to an Agent (ADR-0015).
+Any secret that proves identity to a Server (API key, client secret, access/refresh token); read from a per-Connection environment variable first, else kept in the operating system's credential store (or the opt-in `REDMINE_TUI_SECRET_FILE` store on a host without one), and never shown to an Agent (ADR-0015).
 _Avoid_: password, token (when meaning all of them)
 
 **Login**:

@@ -19,7 +19,7 @@ import fcntl, os, pty, re, select, signal, struct, sys, termios, time
 exe, mode, stub, dest, stand_dir = sys.argv[1:6]
 sys.path.insert(0, stand_dir)
 from vt import screen
-env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") or k in ("HERDR_PLUGIN_CONFIG_DIR", "HERDR_REDMINE_SECRET_FILE")}
+env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") or k in ("REDMINE_TUI_CONFIG_DIR", "REDMINE_TUI_SECRET_FILE")}
 env.update(TERM="xterm-256color", PATH=f"{stub}:{os.environ['PATH']}")
 if mode == "herdr":
     env.update(HERDR_PANE_ID="p1", HERDR_WORKSPACE_ID="w1", HERDR_BIN_PATH=f"{stub}/herdr")

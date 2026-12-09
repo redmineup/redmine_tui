@@ -1,6 +1,6 @@
 //! CLI integration tests (P0 release gate, scenarios A-F and I of the spec): the real binary against the mock Redmine
 //! in scripts/stand/mock_redmine.py. Secrets go through the real `--store-secret` path into a per-test file store
-//! (`HERDR_REDMINE_SECRET_FILE`), never the OS keychain; the one keychain check is `keychain_round_trip` (ignored).
+//! (`REDMINE_TUI_SECRET_FILE`), never the OS keychain; the one keychain check is `keychain_round_trip` (ignored).
 #![cfg(target_os = "macos")]
 
 use serde_json::Value;
@@ -162,8 +162,8 @@ impl Stand {
     fn store_key(&self, conn: &str, key: &str) {
         let mut c = Command::new(BIN)
             .args(["--store-secret", conn, "api_key"])
-            .env("HERDR_PLUGIN_CONFIG_DIR", &self.dir)
-            .env("HERDR_REDMINE_SECRET_FILE", self.dir.join("secrets.json"))
+            .env("REDMINE_TUI_CONFIG_DIR", &self.dir)
+            .env("REDMINE_TUI_SECRET_FILE", self.dir.join("secrets.json"))
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -187,13 +187,13 @@ impl Stand {
     fn run_env(&self, args: &[&str], input: &str, env: &[(&str, &str)]) -> Out {
         let mut child = Command::new(BIN)
             .args(args)
-            .env_remove("HERDR_REDMINE_PROFILE")
+            .env_remove("REDMINE_TUI_PROFILE")
             .env_remove("REDMINE_URL")
             .env_remove("REDMINE_API_KEY")
             .env_remove("REDMINE_ALLOW_HTTP")
             .envs(env.iter().copied())
-            .env("HERDR_PLUGIN_CONFIG_DIR", &self.dir)
-            .env("HERDR_REDMINE_SECRET_FILE", self.dir.join("secrets.json"))
+            .env("REDMINE_TUI_CONFIG_DIR", &self.dir)
+            .env("REDMINE_TUI_SECRET_FILE", self.dir.join("secrets.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -564,9 +564,9 @@ fn d_the_environment_profile_applies_and_the_flag_wins_over_it() {
     let run_env = |args: &[&str]| {
         Command::new(BIN)
             .args(args)
-            .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-            .env("HERDR_REDMINE_SECRET_FILE", s.dir.join("secrets.json"))
-            .env("HERDR_REDMINE_PROFILE", "developer")
+            .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+            .env("REDMINE_TUI_SECRET_FILE", s.dir.join("secrets.json"))
+            .env("REDMINE_TUI_PROFILE", "developer")
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -818,8 +818,8 @@ fn i_action_open_asks_herdr_for_the_plugin_pane_next_to_the_current_one() {
     let (stub, log) = stub_herdr(&s.dir);
     let o = Command::new(BIN)
         .args(["--action", "open"])
-        .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", s.dir.join("secrets.json"))
+        .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+        .env("REDMINE_TUI_SECRET_FILE", s.dir.join("secrets.json"))
         .env("HERDR_BIN_PATH", &stub)
         .env("HERDR_PANE_ID", "p7")
         .output()
@@ -845,8 +845,8 @@ fn i_an_unknown_action_is_a_usage_error_and_herdr_failures_exit_1() {
     assert_eq!(s.run(&["--action", "bogus"]).code, 2);
     let o = Command::new(BIN)
         .args(["--action", "open"])
-        .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", s.dir.join("secrets.json"))
+        .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+        .env("REDMINE_TUI_SECRET_FILE", s.dir.join("secrets.json"))
         .env("HERDR_BIN_PATH", "/nonexistent/herdr")
         .env_remove("HERDR_PANE_ID")
         .output()
@@ -860,8 +860,8 @@ fn p2_action_open_outside_herdr_says_it_needs_herdr() {
     let s = Stand::one();
     let o = Command::new(BIN)
         .args(["--action", "open"])
-        .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", s.dir.join("secrets.json"))
+        .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+        .env("REDMINE_TUI_SECRET_FILE", s.dir.join("secrets.json"))
         .env("HERDR_BIN_PATH", "/nonexistent/herdr")
         .env_remove("HERDR_PANE_ID")
         .env_remove("HERDR_WORKSPACE_ID")
@@ -925,8 +925,8 @@ fn i_cli_commands_work_without_herdr() {
         .args([
             "issue", "list", "--limit", "1", "--fields", "id", "--format", "json",
         ])
-        .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", s.dir.join("secrets.json"))
+        .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+        .env("REDMINE_TUI_SECRET_FILE", s.dir.join("secrets.json"))
         .env("HERDR_BIN_PATH", "/nonexistent/herdr")
         .env("PATH", "/usr/bin:/bin")
         .env_remove("HERDR_PANE_ID")
@@ -3293,16 +3293,16 @@ fn h_the_budget_bounds_the_document_and_strict_refuses_an_incomplete_one() {
         "--preset",
         "full",
         "--max-output-chars",
-        "1000",
+        "700",
         "--format",
         "json",
     ];
     let o = s.run(&base);
     assert_eq!(o.code, 0, "{}", o.stderr);
     let d = o.json()["data"].clone();
-    assert!(d["text"].as_str().unwrap().chars().count() <= 1000);
+    assert!(d["text"].as_str().unwrap().chars().count() <= 700);
     assert!(d["sections"]["notes"]["by_budget"].as_u64().unwrap() > 0);
-    assert_eq!(d["budget"], 1000);
+    assert_eq!(d["budget"], 700);
     let mut strict = base.to_vec();
     strict.push("--strict");
     s.run(&strict).assert_error(13, "incomplete_output");
@@ -3327,7 +3327,7 @@ fn h_text_format_prints_the_document_itself() {
     let s = Stand::one();
     let o = s.run(&["context", "issue", "4", "--format", "text"]);
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.starts_with("Context for Redmine issue #4"));
+    assert!(o.stdout.starts_with("Redmine issue #4."));
     assert!(o.stdout.contains("\n## Notes (5 of 7, oldest first)\n"));
     assert!(
         o.stdout
@@ -3482,7 +3482,7 @@ fn j_no_raw_credential_reaches_the_extension_in_env_argv_or_stdin() {
         &[
             ("REDMINE_API_KEY", "k3y"),
             ("AWS_SECRET_ACCESS_KEY", "s3cret-value"),
-            ("HERDR_REDMINE_API_KEY", "k3y"),
+            ("REDMINE_TUI_API_KEY", "k3y"),
         ],
     );
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -3493,13 +3493,7 @@ fn j_no_raw_credential_reaches_the_extension_in_env_argv_or_stdin() {
         o.stdout
     );
     for k in r["env"].as_object().unwrap().keys() {
-        for leaked in [
-            "KEY",
-            "SECRET",
-            "TOKEN",
-            "HERDR_PLUGIN",
-            "HERDR_REDMINE_API",
-        ] {
+        for leaked in ["KEY", "SECRET", "TOKEN", "HERDR_PLUGIN", "REDMINE_TUI_API"] {
             assert!(!k.contains(leaked), "unexpected variable {k}");
         }
         assert!(
@@ -3508,7 +3502,7 @@ fn j_no_raw_credential_reaches_the_extension_in_env_argv_or_stdin() {
         );
     }
     let env = &r["env"];
-    assert_eq!(env["HERDR_REDMINE_EXTENSION"], "acme");
+    assert_eq!(env["REDMINE_TUI_EXTENSION"], "acme");
     assert_eq!(
         env["PATH"],
         "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
@@ -3700,7 +3694,7 @@ fn store_secret_honours_a_profile_set_in_the_environment() {
         s.run_env(
             &["--store-secret", &c, "api_key"],
             "wrong",
-            &[("HERDR_REDMINE_PROFILE", profile)],
+            &[("REDMINE_TUI_PROFILE", profile)],
         )
     };
     for p in ["readonly", "developer"] {
@@ -4007,11 +4001,11 @@ impl OStand {
                 "--format",
                 "json",
             ])
-            .env_remove("HERDR_REDMINE_PROFILE")
+            .env_remove("REDMINE_TUI_PROFILE")
             .env(&sv, CLIENT_SECRET)
             .envs(extra_env.iter().copied())
-            .env("HERDR_PLUGIN_CONFIG_DIR", &self.s.dir)
-            .env("HERDR_REDMINE_SECRET_FILE", self.s.dir.join("secrets.json"))
+            .env("REDMINE_TUI_CONFIG_DIR", &self.s.dir)
+            .env("REDMINE_TUI_SECRET_FILE", self.s.dir.join("secrets.json"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -4133,7 +4127,7 @@ fn p23_login_and_logout_need_connections_use_and_run_nothing_otherwise() {
         (
             "env",
             &["auth", "logout"],
-            &[("HERDR_REDMINE_PROFILE", "readonly")],
+            &[("REDMINE_TUI_PROFILE", "readonly")],
         ),
     ];
     for (what, args, env) in attempts {
@@ -4361,10 +4355,10 @@ fn p23_an_out_of_band_connection_logs_in_with_a_pasted_code() {
     std::fs::write(&cfg, format!("{t}oob = true\n")).unwrap();
     let mut child = Command::new(BIN)
         .args(["--profile", "operator", "auth", "login", "--no-browser"])
-        .env_remove("HERDR_REDMINE_PROFILE")
+        .env_remove("REDMINE_TUI_PROFILE")
         .env(o.secret_var(), CLIENT_SECRET)
-        .env("HERDR_PLUGIN_CONFIG_DIR", &o.s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", o.s.dir.join("secrets.json"))
+        .env("REDMINE_TUI_CONFIG_DIR", &o.s.dir)
+        .env("REDMINE_TUI_SECRET_FILE", o.s.dir.join("secrets.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4410,10 +4404,10 @@ fn passive_login(
     std::fs::write(&cfg, format!("{t}{extra_toml}")).unwrap();
     let mut child = Command::new(BIN)
         .args(["--profile", "operator", "auth", "login", "--no-browser"])
-        .env_remove("HERDR_REDMINE_PROFILE")
+        .env_remove("REDMINE_TUI_PROFILE")
         .env(o.secret_var(), CLIENT_SECRET)
-        .env("HERDR_PLUGIN_CONFIG_DIR", &o.s.dir)
-        .env("HERDR_REDMINE_SECRET_FILE", o.s.dir.join("secrets.json"))
+        .env("REDMINE_TUI_CONFIG_DIR", &o.s.dir)
+        .env("REDMINE_TUI_SECRET_FILE", o.s.dir.join("secrets.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4497,7 +4491,7 @@ fn p23_a_wrong_client_secret_fails_the_login_without_echoing_it() {
     assert_eq!(o.keyring("tokens"), None);
 }
 
-/// The only test that uses the real OS keychain (the default store when `HERDR_REDMINE_SECRET_FILE` is unset). Not run by
+/// The only test that uses the real OS keychain (the default store when `REDMINE_TUI_SECRET_FILE` is unset). Not run by
 /// `cargo test`, the gates or the stands; run by hand on a workstation: `cargo test --test cli keychain_round_trip -- --ignored`.
 #[test]
 #[ignore = "touches the macOS keychain; run by hand"]
@@ -4507,9 +4501,9 @@ fn keychain_round_trip() {
     let bin = |args: &[&str], input: &str| {
         let mut c = Command::new(BIN)
             .args(args)
-            .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-            .env_remove("HERDR_REDMINE_SECRET_FILE")
-            .env_remove("HERDR_REDMINE_PROFILE")
+            .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+            .env_remove("REDMINE_TUI_SECRET_FILE")
+            .env_remove("REDMINE_TUI_PROFILE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -4529,7 +4523,7 @@ fn keychain_round_trip() {
         .args([
             "delete-generic-password",
             "-s",
-            "herdr-redmine",
+            "redmine-tui",
             "-a",
             &account,
         ])

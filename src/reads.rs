@@ -674,7 +674,28 @@ fn detail(issue: &Value, sections: &[String], last: Option<usize>) -> Result<Val
     if !meta.is_empty() {
         out.insert("sections".into(), Value::Object(meta));
     }
+    if let Some(Value::Array(cf)) = out.get_mut("custom_fields") {
+        compact_custom_fields(cf);
+        if cf.is_empty() {
+            out.remove("custom_fields");
+        }
+    }
     Ok(scrub(&Value::Object(out)))
+}
+
+/// Tokens: a custom field with no value says nothing, and `multiple` is recoverable from the shape of `value` (an array).
+fn compact_custom_fields(cf: &mut Vec<Value>) {
+    cf.retain(|f| match &f["value"] {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    });
+    for f in cf.iter_mut() {
+        if let Some(o) = f.as_object_mut() {
+            o.remove("multiple");
+        }
+    }
 }
 
 // ---- operations ----
@@ -911,6 +932,27 @@ pub fn execute(api: &dyn Api, req: &Request) -> Out {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn empty_custom_fields_and_the_multiple_flag_are_not_printed() {
+        let issue = json!({"id": 1, "custom_fields": [
+            {"id": 98, "name": "MR", "multiple": true, "value": []},
+            {"id": 7, "name": "Env", "multiple": true, "value": ["a", "b"]},
+            {"id": 8, "name": "Ref", "value": ""},
+            {"id": 9, "name": "Ver", "value": "1.2"}]});
+        let d = detail(&issue, &[], None).unwrap();
+        assert_eq!(
+            d["custom_fields"],
+            json!([{"id": 7, "name": "Env", "value": ["a", "b"]}, {"id": 9, "name": "Ver", "value": "1.2"}])
+        );
+        let none = detail(
+            &json!({"id": 1, "custom_fields": [{"id": 98, "multiple": true, "value": []}]}),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(none.get("custom_fields").is_none());
+    }
     use super::*;
     use std::cell::RefCell;
 

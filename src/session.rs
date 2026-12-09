@@ -15,7 +15,7 @@ pub struct Ctx {
 
 /// Entry point for adapters: policy, Connection, execution; also returns the Server's total count for server-paged lists.
 pub fn run_paged(req: &Request, ctx: &Ctx) -> Result<(Value, Option<usize>), Error> {
-    let env = std::env::var("HERDR_REDMINE_PROFILE").ok();
+    let env = std::env::var("REDMINE_TUI_PROFILE").ok();
     run_out_with(req, ctx, &mut Cfg::load(), env.as_deref())
 }
 

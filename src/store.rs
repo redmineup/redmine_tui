@@ -105,7 +105,7 @@ mod tests {
     fn many_to_many_and_session_identity() {
         let d = std::env::temp_dir().join(format!("hr-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        unsafe { std::env::set_var("HERDR_PLUGIN_CONFIG_DIR", &d) };
+        unsafe { std::env::set_var("REDMINE_TUI_CONFIG_DIR", &d) };
         let st = Store::open().unwrap();
         st.add("c", 1, "one", "w1", "claude", Some("S1"), "w1:p1").unwrap();
         st.add("c", 2, "two", "w1", "claude", Some("S1"), "w1:p1").unwrap();

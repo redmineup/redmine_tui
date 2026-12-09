@@ -50,9 +50,9 @@ expect 2 unknown_extension_command -- $BIN ext run ghost.hello
 
 echo; echo "=== scenario J: no raw token reaches the extension (the caller's environment is full of secrets) ==="
 step "REDMINE_API_KEY=k3y AWS_SECRET_ACCESS_KEY=s3cret-value $BIN ext run acme.env --format json   (what the extension saw: env, argv, every message on stdin)"
-out="$(REDMINE_API_KEY=k3y AWS_SECRET_ACCESS_KEY=s3cret-value HERDR_REDMINE_API_KEY=k3y $BIN ext run acme.env --format json)"
+out="$(REDMINE_API_KEY=k3y AWS_SECRET_ACCESS_KEY=s3cret-value REDMINE_TUI_API_KEY=k3y $BIN ext run acme.env --format json)"
 echo "$out" | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print(json.dumps({"env_keys": sorted(r["env"]), "argv_len": len(r["argv"]), "messages_received": [json.loads(m)["method"] for m in r["stdin"]]}, indent=1))'
-echo "(the host sets only PATH, HERDR_REDMINE_EXTENSION and HERDR_REDMINE_PROTOCOL; CPATH, LIBRARY_PATH, MANPATH, SDKROOT, LC_CTYPE and __CF_USER_TEXT_ENCODING are added by macOS's /usr/bin/python3 shim itself)"
+echo "(the host sets only PATH, REDMINE_TUI_EXTENSION and REDMINE_TUI_PROTOCOL; CPATH, LIBRARY_PATH, MANPATH, SDKROOT, LC_CTYPE and __CF_USER_TEXT_ENCODING are added by macOS's /usr/bin/python3 shim itself)"
 if echo "$out" | grep -q 'k3y\|s3cret-value'; then fail "a secret reached the extension"; else ok "neither the stored API key nor the caller's secrets are in what the extension saw"; fi
 
 echo; echo "=== host-authorized reads: same policy, no credential handed over, writes refused ==="

@@ -9,14 +9,14 @@ srv, port = start()
 cfgdir = tempfile.mkdtemp()
 open(f"{cfgdir}/config.toml", "w").write(f'active = "smoke"\npage_size = 25\n[[connection]]\nname = "smoke"\nurl = "http://127.0.0.1:{port}"\nauth = "apikey"\nallow_http = true\n')
 exe = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "target", "debug", "redmine_tui"))
-os.environ["HERDR_REDMINE_SECRET_FILE"] = f"{cfgdir}/secrets.json"  # file store: the OS keychain is never touched (ADR-0015)
-subprocess.run([exe, "--store-secret", "smoke", "api_key"], input=b"k3y", check=True, env=dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir))
+os.environ["REDMINE_TUI_SECRET_FILE"] = f"{cfgdir}/secrets.json"  # file store: the OS keychain is never touched (ADR-0015)
+subprocess.run([exe, "--store-secret", "smoke", "api_key"], input=b"k3y", check=True, env=dict(os.environ, REDMINE_TUI_CONFIG_DIR=cfgdir))
 fakebin = tempfile.mkdtemp(); clip = f"{fakebin}/clip.txt"
 open(f"{fakebin}/pbcopy", "w").write(f"#!/bin/sh\ncat > {clip}\n"); os.chmod(f"{fakebin}/pbcopy", 0o755)
 herdr_calls = f"{fakebin}/herdr_calls.txt"
 open(f"{fakebin}/herdr", "w").write(f"#!/bin/sh\necho \"$@\" >> {herdr_calls}\necho '{{}}'\n"); os.chmod(f"{fakebin}/herdr", 0o755)
 # Herdr mode: the env Herdr sets in a pane plus a reachable herdr CLI (stub)
-env = dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=cfgdir, HERDR_PANE_ID="p1", HERDR_WORKSPACE_ID="w1", HERDR_BIN_PATH=f"{fakebin}/herdr", TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
+env = dict(os.environ, REDMINE_TUI_CONFIG_DIR=cfgdir, HERDR_PANE_ID="p1", HERDR_WORKSPACE_ID="w1", HERDR_BIN_PATH=f"{fakebin}/herdr", TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
 pid, fd = pty.fork()
 if pid == 0:
     os.execve(exe, [exe], env)
@@ -160,8 +160,8 @@ reqs = [q for p, q in GETS if p == "/issues.json"]
 send("Q", 0.5)
 # standalone mode: no pane/workspace env; the herdr stub on PATH must never be called
 os.waitpid(pid, 0)
-env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") or k == "HERDR_REDMINE_SECRET_FILE"}
-env.update(HERDR_PLUGIN_CONFIG_DIR=cfgdir, TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
+env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_") or k == "REDMINE_TUI_SECRET_FILE"}
+env.update(REDMINE_TUI_CONFIG_DIR=cfgdir, TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
 os.remove(herdr_calls) if os.path.exists(herdr_calls) else None
 out = b""
 pid, fd = pty.fork()
@@ -183,11 +183,11 @@ send("?", 0.8); check(seen("Help") and not seen("agent") and not seen("AGENTS"),
 send("c", 0.8); check(seen("Noteon#1"), "standalone: editing still works"); send("\x1b", 0.5)
 check(not os.path.exists(herdr_calls), "standalone: the herdr binary is never run")
 send("\x1b", 0.4); send("Q", 0.5)
-# standalone without HERDR_PLUGIN_CONFIG_DIR: the Connections come from $HOME/.config/herdr-redmine (no herdr lookup)
+# standalone without REDMINE_TUI_CONFIG_DIR: the Connections come from $HOME/.config/redmine-tui (no herdr lookup)
 os.waitpid(pid, 0)
-home = tempfile.mkdtemp(); os.makedirs(f"{home}/.config/herdr-redmine")
-open(f"{home}/.config/herdr-redmine/config.toml", "w").write(open(f"{cfgdir}/config.toml").read())
-env.pop("HERDR_PLUGIN_CONFIG_DIR"); env["HOME"] = home
+home = tempfile.mkdtemp(); os.makedirs(f"{home}/.config/redmine-tui")
+open(f"{home}/.config/redmine-tui/config.toml", "w").write(open(f"{cfgdir}/config.toml").read())
+env.pop("REDMINE_TUI_CONFIG_DIR"); env["HOME"] = home
 out = b""
 pid, fd = pty.fork()
 if pid == 0:
@@ -195,8 +195,8 @@ if pid == 0:
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0)); ROWS = 40
 t0 = time.time()
 while time.time() - t0 < 20 and not seen("Printer on fire"): pump(0.3)
-# the secret store is a file (not the per-HOME keychain), so reaching the issue list proves the Connection came from $HOME/.config/herdr-redmine
-check(seen("Printer on fire") and not seen("Agent"), "standalone: config fallback is $HOME/.config/herdr-redmine")
+# the secret store is a file (not the per-HOME keychain), so reaching the issue list proves the Connection came from $HOME/.config/redmine-tui
+check(seen("Printer on fire") and not seen("Agent"), "standalone: config fallback is $HOME/.config/redmine-tui")
 check(not os.path.exists(herdr_calls), "standalone: the herdr binary is still never run")
 send("Q", 0.5)
 if os.environ.get("DBG"):

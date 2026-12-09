@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stand for #46240 P0-5: core write (issue create/update/delete, notes, relations). Run: scripts/stand/p0-5.sh
 # Prints the real output of acceptance scenarios C, D, E, then the create and relation flows.
-# For a hands-on session against the same mock: scripts/stand/shell.sh, then HERDR_REDMINE_PROFILE=developer (see its banner).
+# For a hands-on session against the same mock: scripts/stand/shell.sh, then REDMINE_TUI_PROFILE=developer (see its banner).
 . "$(dirname "$0")/lib.sh"
 stand_start
 ERR="$(mktemp)"

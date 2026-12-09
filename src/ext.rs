@@ -312,8 +312,8 @@ impl Session {
         let mut child = Command::new(&e.path)
             .env_clear()
             .env("PATH", SAFE_PATH)
-            .env("HERDR_REDMINE_EXTENSION", &e.name)
-            .env("HERDR_REDMINE_PROTOCOL", PROTOCOL.to_string())
+            .env("REDMINE_TUI_EXTENSION", &e.name)
+            .env("REDMINE_TUI_PROTOCOL", PROTOCOL.to_string())
             .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -530,7 +530,7 @@ fn refuse_broker(_: &Value) -> Result<Value, Error> {
 fn initialize(s: &mut Session, name: &str) -> Result<String, Error> {
     let init = s.call(
         "initialize",
-        json!({"host": "herdr-redmine", "host_version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL}),
+        json!({"host": "redmine_tui", "host_version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL}),
         &mut refuse_broker,
     )?;
     if init["protocol"] != json!(PROTOCOL) {
@@ -1640,13 +1640,13 @@ mod tests {
         let dir = ready(None);
         let r = go(&dir, "acme.env", json!({}), policy::Profile::ReadOnly).unwrap();
         let env = r["env"].as_object().unwrap();
-        assert_eq!(env["HERDR_REDMINE_EXTENSION"], "acme");
-        assert_eq!(env["HERDR_REDMINE_PROTOCOL"], "1");
+        assert_eq!(env["REDMINE_TUI_EXTENSION"], "acme");
+        assert_eq!(env["REDMINE_TUI_PROTOCOL"], "1");
         for k in [
             "HOME",
             "USER",
-            "HERDR_PLUGIN_CONFIG_DIR",
-            "HERDR_REDMINE_PROFILE",
+            "REDMINE_TUI_CONFIG_DIR",
+            "REDMINE_TUI_PROFILE",
         ] {
             assert!(!env.contains_key(k), "{k} leaked");
         }

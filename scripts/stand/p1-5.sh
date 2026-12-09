@@ -42,9 +42,9 @@ step "$BIN context issue 1 --include description,attachments --format text   (is
 $BIN context issue 1 --include description,attachments --format text
 
 echo; echo "=== the size budget: whole old notes are dropped, newest kept first ==="
-step "$BIN context issue 4 --preset full --max-output-chars 1000 --format json --jq '.sections.notes, .chars'"
-out="$($BIN context issue 4 --preset full --max-output-chars 1000 --format json)"
-echo "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["sections"]["notes"], "chars:", d["chars"]); assert d["chars"]<=1000 and d["sections"]["notes"]["by_budget"]>0 and "note number 7" in d["text"]' && ok "document within 1000 characters, by_budget > 0, newest note kept" || fail "budget"
+step "$BIN context issue 4 --preset full --max-output-chars 700 --format json --jq '.sections.notes, .chars'"
+out="$($BIN context issue 4 --preset full --max-output-chars 700 --format json)"
+echo "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["sections"]["notes"], "chars:", d["chars"]); assert d["chars"]<=700 and d["sections"]["notes"]["by_budget"]>0 and "note number 7" in d["text"]' && ok "document within 700 characters, by_budget > 0, newest note kept" || fail "budget"
 expect 2 budget_too_small -- $BIN context issue 4 --max-output-chars 40
 
 echo; echo "=== untrusted content stays wrapped; redaction; refusals ==="

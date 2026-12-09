@@ -1551,11 +1551,14 @@ fn run_batch(g: &Global, req: &Request, ctx: &crate::session::Ctx, fmt: Format) 
 
 /// Runs one operation and prints it. Success data goes to stdout, errors to stderr (JSON). Returns the exit code.
 pub fn run(g: &Global, req: &Request) -> i32 {
-    let fmt = g.format.unwrap_or(if std::io::stdout().is_terminal() {
-        Format::Text
-    } else {
-        Format::Json
-    });
+    // `context issue` is a document for an agent: the text alone, without the JSON envelope, unless a format is asked for.
+    let fmt = g.format.unwrap_or(
+        if std::io::stdout().is_terminal() || matches!(req, Request::ContextIssue { .. }) {
+            Format::Text
+        } else {
+            Format::Json
+        },
+    );
     let ctx = crate::session::Ctx {
         profile: g.profile.clone(),
         connection: g.connection.clone(),
@@ -1810,8 +1813,7 @@ mod tests {
     }
 
     fn tmp(name: &str, body: &str) -> String {
-        let d =
-            std::env::temp_dir().join(format!("herdr-redmine-cli-{}-{name}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("redmine-tui-cli-{}-{name}", std::process::id()));
         std::fs::write(&d, body).unwrap();
         d.to_string_lossy().into_owned()
     }

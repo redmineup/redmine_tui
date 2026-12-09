@@ -80,8 +80,8 @@ impl Stand {
         let s = Stand { dir, mock, port };
         let mut c = Command::new(BIN)
             .args(["--store-secret", &id, "api_key"])
-            .env("HERDR_PLUGIN_CONFIG_DIR", &s.dir)
-            .env("HERDR_REDMINE_SECRET_FILE", s.dir.join("secrets.json"))
+            .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+            .env("REDMINE_TUI_SECRET_FILE", s.dir.join("secrets.json"))
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -95,11 +95,11 @@ impl Stand {
     pub fn run(&self, args: &[&str]) -> Out {
         let o = Command::new(BIN)
             .args(args)
-            .env_remove("HERDR_REDMINE_PROFILE")
+            .env_remove("REDMINE_TUI_PROFILE")
             .env_remove("REDMINE_URL")
             .env_remove("REDMINE_API_KEY")
-            .env("HERDR_PLUGIN_CONFIG_DIR", &self.dir)
-            .env("HERDR_REDMINE_SECRET_FILE", self.dir.join("secrets.json"))
+            .env("REDMINE_TUI_CONFIG_DIR", &self.dir)
+            .env("REDMINE_TUI_SECRET_FILE", self.dir.join("secrets.json"))
             .stdin(Stdio::null())
             .output()
             .unwrap();

@@ -69,33 +69,14 @@ impl Default for Cfg {
     }
 }
 
-/// Set by the standalone TUI: the `herdr` binary is not consulted for the config dir.
-static STANDALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_standalone() {
-    STANDALONE.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Plugin config dir: `HERDR_PLUGIN_CONFIG_DIR`, else what `herdr plugin config-dir` says, else `~/.config/herdr-redmine`.
-fn resolve_dir(env_dir: Option<&str>, herdr_lookup: impl FnOnce() -> Option<PathBuf>, home: Option<&str>) -> PathBuf {
-    env_dir
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(herdr_lookup)
-        .unwrap_or_else(|| PathBuf::from(home.unwrap_or_default()).join(".config/herdr-redmine"))
+/// The one config dir for the TUI and the CLI, in every mode: `REDMINE_TUI_CONFIG_DIR`, else `~/.config/redmine-tui`.
+/// Herdr is not consulted (it is only an optional host, ADR-0014).
+fn resolve_dir(env_dir: Option<&str>, home: Option<&str>) -> PathBuf {
+    env_dir.filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home.unwrap_or_default()).join(".config/redmine-tui"))
 }
 
 pub fn dir() -> PathBuf {
-    let lookup = || {
-        if STANDALONE.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
-        let o = std::process::Command::new("herdr").args(["plugin", "config-dir", PLUGIN_ID]).output().ok()?;
-        let s = String::from_utf8(o.stdout).ok()?;
-        let s = s.trim();
-        (o.status.success() && !s.is_empty()).then(|| PathBuf::from(s))
-    };
-    let d = resolve_dir(std::env::var("HERDR_PLUGIN_CONFIG_DIR").ok().as_deref(), lookup, std::env::var("HOME").ok().as_deref());
+    let d = resolve_dir(std::env::var("REDMINE_TUI_CONFIG_DIR").ok().as_deref(), std::env::var("HOME").ok().as_deref());
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -188,11 +169,11 @@ fn resolve(conn: &str, kind: &str, env: impl Fn(&str) -> Option<String>, stored:
     stored().map(|v| (v, Source::Keyring))
 }
 
-/// Opt-in file store for hosts without an OS keyring (containers, CI, the test stands): `HERDR_REDMINE_SECRET_FILE=<path>`
+/// Opt-in file store for hosts without an OS keyring (containers, CI, the test stands): `REDMINE_TUI_SECRET_FILE=<path>`
 /// replaces the keyring for every stored secret (`--store-secret`, `auth login`, the TUI). A JSON map, created 0600; the OS
 /// keyring is not touched while it is set. See ADR-0015.
 fn store_path() -> Option<PathBuf> {
-    env_nonempty("HERDR_REDMINE_SECRET_FILE").map(PathBuf::from)
+    env_nonempty("REDMINE_TUI_SECRET_FILE").map(PathBuf::from)
 }
 
 fn file_load(path: &std::path::Path) -> std::collections::BTreeMap<String, String> {
@@ -213,13 +194,19 @@ fn file_save(path: &std::path::Path, m: &std::collections::BTreeMap<String, Stri
 
 // Credentials live in the OS store, one entry per connection and kind (api_key, client_secret, tokens).
 fn entry(conn: &str, kind: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new("herdr-redmine", &format!("{conn}:{kind}")).map_err(|e| e.to_string())
+    keyring::Entry::new(KEYRING_SERVICE, &format!("{conn}:{kind}")).map_err(|e| e.to_string())
 }
+const KEYRING_SERVICE: &str = "redmine-tui";
+/// Service name before the rename; read as a fallback so stored secrets survive.
+const LEGACY_KEYRING_SERVICE: &str = "herdr-redmine";
 pub fn secret_get(conn: &str, kind: &str) -> Option<String> {
     if let Some(p) = store_path() {
         return file_load(&p).get(&format!("{conn}:{kind}")).cloned();
     }
-    entry(conn, kind).ok()?.get_password().ok()
+    if let Some(v) = entry(conn, kind).ok().and_then(|e| e.get_password().ok()) {
+        return Some(v);
+    }
+    keyring::Entry::new(LEGACY_KEYRING_SERVICE, &format!("{conn}:{kind}")).ok()?.get_password().ok()
 }
 pub fn secret_set(conn: &str, kind: &str, v: &str) -> Result<(), String> {
     if let Some(p) = store_path() {
@@ -238,6 +225,9 @@ pub fn secret_del(conn: &str, kind: &str) {
         return;
     }
     if let Ok(e) = entry(conn, kind) {
+        let _ = e.delete_credential();
+    }
+    if let Ok(e) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, &format!("{conn}:{kind}")) {
         let _ = e.delete_credential();
     }
 }
@@ -312,20 +302,13 @@ mod tests {
     }
 
     #[test]
-    fn env_dir_wins_and_nothing_else_is_asked() {
-        let d = resolve_dir(Some("/cfg"), || panic!("no lookup"), Some("/home/u"));
-        assert_eq!(d, PathBuf::from("/cfg"));
+    fn env_dir_wins() {
+        assert_eq!(resolve_dir(Some("/cfg"), Some("/home/u")), PathBuf::from("/cfg"));
     }
 
     #[test]
-    fn herdr_lookup_is_used_when_the_env_is_missing() {
-        let d = resolve_dir(None, || Some(PathBuf::from("/from/herdr")), Some("/home/u"));
-        assert_eq!(d, PathBuf::from("/from/herdr"));
-    }
-
-    #[test]
-    fn without_env_and_lookup_the_default_is_under_home_config() {
-        let d = resolve_dir(Some(""), || None, Some("/home/u"));
-        assert_eq!(d, PathBuf::from("/home/u/.config/herdr-redmine"));
+    fn without_env_the_default_is_under_home_config() {
+        assert_eq!(resolve_dir(Some(""), Some("/home/u")), PathBuf::from("/home/u/.config/redmine-tui"));
+        assert_eq!(resolve_dir(None, Some("/home/u")), PathBuf::from("/home/u/.config/redmine-tui"));
     }
 }

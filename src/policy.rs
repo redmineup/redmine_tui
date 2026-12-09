@@ -95,7 +95,7 @@ impl Profile {
     }
 }
 
-/// Profile from `--profile`, else `HERDR_REDMINE_PROFILE`, else readonly.
+/// Profile from `--profile`, else `REDMINE_TUI_PROFILE`, else readonly.
 pub fn resolve(flag: Option<&str>, env: Option<&str>) -> Result<Profile, Error> {
     match flag.or(env).filter(|s| !s.is_empty()) {
         None => Ok(Profile::DEFAULT),

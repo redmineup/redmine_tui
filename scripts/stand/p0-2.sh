@@ -3,7 +3,7 @@
 . "$(dirname "$0")/lib.sh"
 stand_start
 ERR="$(mktemp)"
-CFG="$HERDR_PLUGIN_CONFIG_DIR/config.toml"
+CFG="$REDMINE_TUI_CONFIG_DIR/config.toml"
 printf '[[connection]]\nname = "dead"\nurl = "http://127.0.0.1:1"\nauth = "apikey"\nallow_http = true\n[[connection]]\nname = "nokey"\nurl = "http://127.0.0.1:%s"\nauth = "apikey"\nallow_http = true\n' "$PORT" >>"$CFG"
 printf k3y | "$BIN" --store-secret dead api_key
 trap stand_stop EXIT

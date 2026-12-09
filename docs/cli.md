@@ -1,10 +1,10 @@
 # Using the CLI
 
-`redmine_tui` (built into `bin/redmine_tui` by Herdr, or `target/debug/redmine_tui` from `cargo build`) reads and changes Redmine issues without raw REST calls. Exact output shapes and exit codes: [cli-contract.md](./cli-contract.md). Safety model: [security.md](./security.md). An Agent should load [skills/redmine/SKILL.md](../skills/redmine/SKILL.md) instead.
+`redmine_tui` (`cargo install --path . --root . --locked` gives `bin/redmine_tui`, `cargo build` gives `target/debug/redmine_tui`; Herdr builds the same binary when it hosts the plugin) reads and changes Redmine issues without raw REST calls. Exact output shapes and exit codes: [cli-contract.md](./cli-contract.md). Safety model: [security.md](./security.md). An Agent should load [skills/redmine/SKILL.md](../skills/redmine/SKILL.md) instead.
 
 ## Setup
 
-The CLI reuses the TUI's Connections (`config.toml` in the plugin config dir, `HERDR_PLUGIN_CONFIG_DIR`, else `~/.config/herdr-redmine`; the standalone TUI uses the same rule and never asks `herdr`, see [ADR-0014](./adr/0014-herdr-is-optional-for-the-tui.md)) and the OS keyring for secrets, unless the environment supplies them (below). A Connection is created in the TUI, or by hand for an API key:
+The CLI reuses the TUI's Connections (`config.toml` in the config dir `REDMINE_TUI_CONFIG_DIR`, else `~/.config/redmine-tui`; the TUI uses the same dir in every mode, see [ADR-0014](./adr/0014-herdr-is-optional-for-the-tui.md)) and the OS keyring for secrets, unless the environment supplies them (below). A Connection is created in the TUI, or by hand for an API key:
 
 ```sh
 printf %s "$KEY" | redmine_tui --store-secret work api_key   # secret on stdin, never argv
@@ -24,7 +24,7 @@ No keyring and no TUI needed ([ADR-0015](./adr/0015-credentials-from-the-environ
 | `REDMINE_OAUTH_CLIENT_SECRET_<NAME>` | OAuth client secret (optional: omit it for a non-confidential app) |
 | `REDMINE_OAUTH_TOKENS_<NAME>` | OAuth tokens: the stored JSON `{"access":..,"refresh":..,"expires_at":..}` or a bare access token |
 | `REDMINE_URL` (+ `REDMINE_API_KEY`, or `REDMINE_OAUTH_CLIENT_ID` + the two OAuth variables without suffix) | env-only Connection named `env`, no config file; the default while `REDMINE_URL` is set. `REDMINE_ALLOW_HTTP=1` for a plain-http loopback Server |
-| `HERDR_REDMINE_SECRET_FILE` | path of a 0600 JSON file used instead of the OS keyring for stored secrets (headless hosts, test stands) |
+| `REDMINE_TUI_SECRET_FILE` | path of a 0600 JSON file used instead of the OS keyring for stored secrets (headless hosts, test stands) |
 
 ```sh
 REDMINE_URL=https://redmine.example.com REDMINE_API_KEY=... redmine_tui issue list
@@ -58,7 +58,7 @@ redmine_tui project list | status list | tracker list | priority list | query li
 Writes need a profile above `readonly` (see [security.md](./security.md)):
 
 ```sh
-export HERDR_REDMINE_PROFILE=developer
+export REDMINE_TUI_PROFILE=developer
 redmine_tui issue update 45997 --status Resolved --assignee @me
 redmine_tui issue create --project development --subject "Example" --description-file description.md
 redmine_tui issue note add 45997 --file note.md          # or text as the argument, `-` for stdin
