@@ -57,6 +57,24 @@ pub struct ExtCommand {
     pub broker_reads: bool,
     #[serde(default)]
     pub inputs: Vec<Input>,
+    /// What an agent must know to use the command well (shown by `schema`); the extension's own help.
+    #[serde(default)]
+    pub caveats: Vec<String>,
+}
+
+/// One Redmine endpoint an extension declares it needs through `host.rest`, recorded at registration under the executable's
+/// hash. The host knows no extension by name: what a program may reach is what it declared when the operator registered it
+/// (the registration output lists it). `:id` is a decimal number, everything else in `path` is literal. `query` lists the
+/// only parameter names that may be sent, `body` the only request-body leaves as dotted paths (`[]` for array items), so a
+/// field the extension has no business setting cannot be smuggled through.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RestRule {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub query: Vec<String>,
+    #[serde(default)]
+    pub body: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -68,6 +86,8 @@ pub struct Extension {
     pub version: String,
     pub timeout_ms: u64,
     pub commands: Vec<ExtCommand>,
+    #[serde(default)]
+    pub rest: Vec<RestRule>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -171,10 +191,63 @@ fn validate_command(ext: &str, v: &Value) -> Result<ExtCommand, Error> {
         }
     }
     c.summary = clean(&c.summary);
+    c.caveats = c.caveats.iter().take(8).map(|x| clean(x)).collect();
     for inp in &mut c.inputs {
         inp.description = clean(&inp.description);
     }
     Ok(c)
+}
+
+/// Parameters and body fields that could change how Redmine reads the request, never allowed whatever an extension declares.
+const FORBIDDEN_NAMES: &[&str] = &["key", "api_key", "_method", "format", "callback"];
+
+fn validate_rest(ext: &str, v: &Value) -> Result<Vec<RestRule>, Error> {
+    let list: Vec<RestRule> = match v {
+        Value::Null => vec![],
+        v => serde_json::from_value(v.clone())
+            .map_err(|e| bad_decl(ext, format!("`rest` declaration: {e}")))?,
+    };
+    if list.len() > 64 {
+        return Err(bad_decl(ext, "`rest` has more than 64 rules".into()));
+    }
+    let name_ok = |n: &str| {
+        !n.is_empty()
+            && n.len() <= 64
+            && n.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_[].".contains(&c))
+    };
+    for r in &list {
+        let path_ok = r.path.starts_with('/')
+            && r.path.ends_with(".json")
+            && r.path.len() <= 200
+            && r.path
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/_-.:".contains(&c))
+            && !r.path.contains("..")
+            && !r.path.contains("//");
+        if !["GET", "POST", "PUT", "DELETE"].contains(&r.method.as_str()) || !path_ok {
+            return Err(bad_decl(
+                ext,
+                format!(
+                    "rest rule '{} {}': a method GET, POST, PUT or DELETE and a literal path ending in .json (`:id` for a number)",
+                    r.method, r.path
+                ),
+            ));
+        }
+        for n in r.query.iter().chain(&r.body) {
+            let first = n.split(['.', '[']).next().unwrap_or("");
+            if !name_ok(n) || FORBIDDEN_NAMES.contains(&first) {
+                return Err(bad_decl(
+                    ext,
+                    format!(
+                        "rest rule '{} {}': '{n}' is not an allowed parameter or body field name",
+                        r.method, r.path
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(list)
 }
 
 fn validate_all(ext: &str, cmds: &[Value]) -> Result<Vec<ExtCommand>, Error> {
@@ -273,6 +346,8 @@ type Broker<'a> = &'a mut dyn FnMut(&Value) -> Result<Value, Error>;
 pub struct Grant<'a> {
     pub ext: &'a str,
     pub write: bool,
+    /// What the extension declared at registration (`RestRule`); nothing else is reachable through `host.rest`.
+    pub rest: &'a [RestRule],
 }
 pub type HostBroker<'a> = &'a mut dyn FnMut(&Value, &Grant) -> Result<Value, Error>;
 
@@ -554,13 +629,20 @@ fn initialize(s: &mut Session, name: &str) -> Result<String, Error> {
 }
 
 /// initialize + commands, with the declaration checked against the registered name.
-fn handshake(s: &mut Session, name: &str) -> Result<(String, Vec<ExtCommand>), Error> {
+fn handshake(
+    s: &mut Session,
+    name: &str,
+) -> Result<(String, Vec<ExtCommand>, Vec<RestRule>), Error> {
     let version = initialize(s, name)?;
     let cmds = s.call("commands", json!({}), &mut refuse_broker)?;
     let list = cmds["commands"]
         .as_array()
         .ok_or_else(|| bad_decl(name, "`commands` must answer {\"commands\": [...]}".into()))?;
-    Ok((version, validate_all(name, list)?))
+    Ok((
+        version,
+        validate_all(name, list)?,
+        validate_rest(name, &cmds["rest"])?,
+    ))
 }
 
 /// Records an executable after running it once (`initialize`, `commands`, `shutdown`) to read what it declares.
@@ -606,12 +688,14 @@ pub fn register(
         version: String::new(),
         timeout_ms,
         commands: vec![],
+        rest: vec![],
     };
     let mut s = Session::start(&ext, timeout_ms)?;
-    let (version, commands) = handshake(&mut s, name)?;
+    let (version, commands, rest) = handshake(&mut s, name)?;
     s.shutdown()?;
     ext.version = version;
     ext.commands = commands;
+    ext.rest = rest;
     let mut m = load(dir)?;
     m.extensions.retain(|e| e.name != name);
     m.extensions.push(ext.clone());
@@ -621,7 +705,8 @@ pub fn register(
 
 fn describe(e: &Extension) -> Value {
     json!({"name": e.name, "path": e.path, "sha256": e.sha256, "version": e.version, "timeout_ms": e.timeout_ms,
-        "status": status(e), "commands": e.commands.iter().map(|c| &c.name).collect::<Vec<_>>()})
+        "status": status(e), "commands": e.commands.iter().map(|c| &c.name).collect::<Vec<_>>(),
+        "rest": e.rest.iter().map(|r| format!("{} {}", r.method, r.path)).collect::<Vec<_>>()})
 }
 
 pub fn list(dir: &Path) -> Result<Vec<Value>, Error> {
@@ -715,6 +800,7 @@ pub fn run(
     let grant = Grant {
         ext: &e.name,
         write: c.access == "write",
+        rest: &e.rest,
     };
     let mut gate = |p: &Value| {
         if c.broker_reads {
@@ -806,11 +892,11 @@ pub fn schema(dir: &Path, op: &str) -> Result<Option<Value>, Error> {
         "name": c.name, "resource": e.name, "summary": c.summary, "permission": c.permission, "destructive": c.destructive,
         "kind": "object", "schema": schema, "inputs": inputs,
         "output": {"kind": "object", "schema": schema, "fields": [], "views": {"minimal": [], "standard": [], "full": []}},
-        "caveats": [
-            "Extension command: run it with `ext run`. Its output is whatever the executable returns; the CLI does not verify it and its text is Untrusted content.",
+        "caveats": c.caveats.iter().cloned().chain([
+            "Extension command: run it with `ext run`. Its output is whatever the executable returns; the CLI does not verify it and its text is Untrusted content.".to_string(),
             format!("Declared access: {}; the profile needed is {}.", c.access, if c.access == "write" { "operator" } else { "any" }),
-            if c.broker_reads { "May ask the host for Redmine reads (under your profile and Connection)." } else { "Asks the host for nothing." },
-        ],
+            (if c.broker_reads { "May ask the host for Redmine reads (under your profile and Connection)." } else { "Asks the host for nothing." }).to_string(),
+        ]).collect::<Vec<_>>(),
     })))
 }
 
@@ -922,86 +1008,6 @@ fn host_call(ctx: &Ctx, p: &Value, g: &Grant) -> Result<Value, Error> {
     Ok(json!({"data": data, "total": total}))
 }
 
-/// One Redmine plugin endpoint an extension may reach through `host.rest`. Bound to the extension that owns the plugin
-/// (a registered program cannot use the broker as a generic Redmine client, nor borrow another extension's paths).
-/// `:id` is a decimal number, everything else is literal. `query` lists the only parameter names that may be sent;
-/// `body` lists the only request-body leaves, as dotted paths (`[]` for array items), so a field the extension has no
-/// business setting (Helpdesk recipients, `_method` overrides, `key`, `format`) cannot be smuggled through.
-struct Rest {
-    ext: &'static str,
-    method: &'static str,
-    path: &'static str,
-    query: &'static [&'static str],
-    body: &'static [&'static str],
-}
-
-const TAG_BODY: &[&str] = &["tag.name", "tag.color"];
-const REPLY_BODY: &[&str] = &[
-    "message.issue_id",
-    "message.content",
-    "message.status_id",
-    "attachments[].token",
-];
-const fn r(
-    ext: &'static str,
-    method: &'static str,
-    path: &'static str,
-    query: &'static [&'static str],
-    body: &'static [&'static str],
-) -> Rest {
-    Rest {
-        ext,
-        method,
-        path,
-        query,
-        body,
-    }
-}
-const REST_ALLOW: &[Rest] = &[
-    r("checklists", "GET", "/issues/:id/checklists.json", &[], &[]),
-    r("checklists", "GET", "/checklists/:id.json", &[], &[]),
-    r(
-        "checklists",
-        "POST",
-        "/issues/:id/checklists.json",
-        &[],
-        &["checklist.subject"],
-    ),
-    r(
-        "checklists",
-        "PUT",
-        "/checklists/:id.json",
-        &[],
-        &["checklist.subject", "checklist.is_done"],
-    ),
-    r("checklists", "DELETE", "/checklists/:id.json", &[], &[]),
-    r(
-        "tags",
-        "GET",
-        "/tags.json",
-        &["limit", "offset", "kind"],
-        &[],
-    ),
-    r("tags", "GET", "/tags/:id.json", &[], &[]),
-    r("tags", "POST", "/tags.json", &[], TAG_BODY),
-    r("tags", "PUT", "/tags/:id.json", &[], TAG_BODY),
-    r("tags", "DELETE", "/tags/:id.json", &[], &[]),
-    r(
-        "helpdesk",
-        "GET",
-        "/helpdesk_tickets/:id.json",
-        &["include"],
-        &[],
-    ),
-    r(
-        "helpdesk",
-        "POST",
-        "/helpdesk/email_note.json",
-        &[],
-        REPLY_BODY,
-    ),
-];
-
 fn seg_matches(pat: &str, seg: &str) -> bool {
     match pat.strip_prefix(":id") {
         Some(suffix) => seg.strip_suffix(suffix).is_some_and(|n| {
@@ -1018,6 +1024,8 @@ fn path_matches(pat: &str, path: &str) -> bool {
 
 fn leaves(v: &Value, at: &str, out: &mut Vec<String>) {
     match v {
+        Value::Object(m) if m.is_empty() => out.push(at.to_string()),
+        Value::Array(a) if a.is_empty() => out.push(format!("{at}[]")),
         Value::Object(m) => m.iter().for_each(|(k, x)| {
             leaves(
                 x,
@@ -1043,13 +1051,17 @@ fn check_rest<'a>(g: &Grant, rest: &'a Value) -> Result<Vec<(&'a str, String)>, 
             "host.rest needs rest.method and rest.path",
         ));
     };
-    let Some(e) = REST_ALLOW
+    let Some(e) = g
+        .rest
         .iter()
-        .find(|e| e.ext == g.ext && e.method == method && path_matches(e.path, path))
+        .find(|e| e.method == method && path_matches(&e.path, path))
     else {
         return Err(refused(
             "broker_call_refused",
-            format!("{method} {path} is not a path '{}' may reach", g.ext),
+            format!(
+                "{method} {path} is not a path '{}' declared when it was registered",
+                g.ext
+            ),
         ));
     };
     if method != "GET" && !g.write {
@@ -1060,26 +1072,41 @@ fn check_rest<'a>(g: &Grant, rest: &'a Value) -> Result<Vec<(&'a str, String)>, 
     }
     let query = match rest.get("query") {
         None | Some(Value::Null) => vec![],
-        Some(Value::Object(m)) => m
-            .iter()
-            .map(|(k, v)| match v {
-                Value::String(x) if e.query.contains(&k.as_str()) => Ok((k.as_str(), x.clone())),
-                Value::Number(x) if e.query.contains(&k.as_str()) => {
-                    Ok((k.as_str(), x.to_string()))
-                }
-                _ => Err(refused(
+        Some(Value::Object(m)) => {
+            let bad = |k: &str| {
+                refused(
                     "broker_invalid_call",
                     format!("query parameter '{k}' is not allowed here"),
-                )),
-            })
-            .collect::<Result<_, _>>()?,
+                )
+            };
+            let one = |k: &'a str, v: &Value| match v {
+                Value::String(x) => Some((k, x.clone())),
+                Value::Number(x) => Some((k, x.to_string())),
+                _ => None,
+            };
+            let mut out = vec![];
+            for (k, v) in m {
+                if !e.query.iter().any(|q| q == k) {
+                    return Err(bad(k));
+                }
+                // an array repeats the parameter (`f[]=a&f[]=b`), allowed for the names that end in `[]`
+                let vals: Vec<&Value> = match v {
+                    Value::Array(a) if k.ends_with("[]") => a.iter().collect(),
+                    v => vec![v],
+                };
+                for v in vals {
+                    out.push(one(k.as_str(), v).ok_or_else(|| bad(k))?);
+                }
+            }
+            out
+        }
         _ => return Err(err("broker_invalid_call", "rest.query must be an object")),
     };
     let mut got = vec![];
     if let Some(b) = rest.get("body").filter(|b| !b.is_null()) {
         leaves(b, "", &mut got);
     }
-    if let Some(bad) = got.iter().find(|l| !e.body.contains(&l.as_str())) {
+    if let Some(bad) = got.iter().find(|l| !e.body.iter().any(|b| b == *l)) {
         let name = if bad.is_empty() {
             "(a bare value)"
         } else {
@@ -1209,139 +1236,180 @@ mod tests {
         v
     }
 
-    fn code(ext: &str, write: bool, r: Value) -> String {
-        let g = Grant { ext, write };
+    /// What a made-up extension "declared" at registration: the host knows no extension by name.
+    fn declared() -> Vec<RestRule> {
+        let rule = |method: &str, path: &str, query: &[&str], body: &[&str]| RestRule {
+            method: method.into(),
+            path: path.into(),
+            query: query.iter().map(|s| s.to_string()).collect(),
+            body: body.iter().map(|s| s.to_string()).collect(),
+        };
+        vec![
+            rule("GET", "/things/:id/parts.json", &[], &[]),
+            rule("GET", "/things/:id.json", &["include"], &[]),
+            rule("POST", "/things.json", &[], &["thing.name", "thing.color"]),
+            rule("PUT", "/things/:id.json", &[], &["thing.name"]),
+            rule("DELETE", "/things/:id.json", &[], &[]),
+            rule(
+                "PUT",
+                "/records/:id.json",
+                &[],
+                &["record.tag_list[]", "record.add_tag_list[]"],
+            ),
+            rule(
+                "GET",
+                "/records.json",
+                &["f[]", "op[tags]", "v[tags][]", "limit"],
+                &[],
+            ),
+        ]
+    }
+
+    fn code(write: bool, r: Value) -> String {
+        let rules = declared();
+        let g = Grant {
+            ext: "demo",
+            write,
+            rest: &rules,
+        };
         check_rest(&g, &r)
             .map(|_| "ok".into())
             .unwrap_or_else(|e| e.code)
     }
 
     #[test]
-    fn rest_paths_are_bound_to_the_extension_and_to_whole_paths_with_numeric_ids() {
+    fn rest_reaches_only_what_the_extension_declared_and_only_whole_paths_with_numeric_ids() {
         let none = json!({});
-        assert_eq!(
-            code(
-                "checklists",
-                false,
-                rest("GET", "/issues/12/checklists.json", none.clone())
-            ),
-            "ok"
-        );
-        assert_eq!(
-            code(
-                "tags",
-                false,
-                rest("GET", "/issues/12/checklists.json", none.clone())
-            ),
-            "broker_call_refused"
-        );
-        assert_eq!(
-            code("acme", false, rest("GET", "/tags.json", none.clone())),
-            "broker_call_refused"
-        );
-        for bad in [
-            "/issues/x/checklists.json",
-            "/issues//checklists.json",
-            "/issues/1/checklists.json/",
-            "/issues/1/checklists.json?x=1",
-            "/issues/1/../users.json",
-            "/issues/%31/checklists.json",
-            "/users/current.json",
+        for (path, want) in [
+            ("/things/12/parts.json", "ok"),
+            ("/things/12.json", "ok"),
+            ("/things/12/parts.json?x=1", "broker_call_refused"),
+            ("/things/1x/parts.json", "broker_call_refused"),
+            ("/things//parts.json", "broker_call_refused"),
+            ("/things/12/parts/extra.json", "broker_call_refused"),
+            ("/things/12/other.json", "broker_call_refused"),
+            ("/users/current.json", "broker_call_refused"),
         ] {
-            assert_eq!(
-                code("checklists", false, rest("GET", bad, none.clone())),
-                "broker_call_refused",
-                "{bad}"
-            );
+            assert_eq!(code(false, rest("GET", path, none.clone())), want, "{path}");
         }
         assert_eq!(
-            code(
-                "checklists",
-                true,
-                rest("PUT", "/checklists/7/done", none.clone())
-            ),
+            code(false, rest("PATCH", "/things/12.json", none.clone())),
             "broker_call_refused"
         );
+        let rules: Vec<RestRule> = vec![];
+        let g = Grant {
+            ext: "bare",
+            write: true,
+            rest: &rules,
+        };
         assert_eq!(
-            code(
-                "helpdesk",
-                true,
-                rest("PUT", "/helpdesk_tickets/1.json", none)
-            ),
-            "broker_call_refused"
+            check_rest(&g, &rest("GET", "/things/1.json", none))
+                .unwrap_err()
+                .code,
+            "broker_call_refused",
+            "an extension that declared nothing reaches nothing"
         );
     }
 
     #[test]
-    fn rest_writes_need_the_grant_and_a_known_body_and_query() {
-        let reply = json!({"body": {"message": {"issue_id": 1, "content": "hi"}, "attachments": [{"token": "t"}]}});
+    fn rest_writes_need_the_grant_a_known_body_and_known_query_names() {
+        let body = json!({"body": {"thing": {"name": "x", "color": "#fff"}}});
+        assert_eq!(code(true, rest("POST", "/things.json", body.clone())), "ok");
         assert_eq!(
-            code(
-                "helpdesk",
-                true,
-                rest("POST", "/helpdesk/email_note.json", reply.clone())
-            ),
-            "ok"
-        );
-        assert_eq!(
-            code(
-                "helpdesk",
-                false,
-                rest("POST", "/helpdesk/email_note.json", reply)
-            ),
+            code(false, rest("POST", "/things.json", body)),
             "broker_write_denied"
         );
-        for extra in ["to_address", "cc_address", "bcc_address", "from_address"] {
-            let mut m = json!({"issue_id": 1, "content": "hi"});
-            m[extra] = json!("x@example.com");
-            let r = rest(
-                "POST",
-                "/helpdesk/email_note.json",
-                json!({"body": {"message": m}}),
-            );
-            assert_eq!(code("helpdesk", true, r), "broker_invalid_call", "{extra}");
+        for extra in [
+            json!({"thing": {"name": "x", "owner": 1}}),
+            json!({"thing": {"name": "x"}, "key": "k"}),
+            json!({"thing": {"name": {"deep": 1}}}),
+            json!({"_method": "DELETE"}),
+        ] {
+            let r = rest("POST", "/things.json", json!({"body": extra.clone()}));
+            assert_eq!(code(true, r), "broker_invalid_call", "{extra}");
         }
-        let top = rest(
-            "POST",
-            "/helpdesk/email_note.json",
-            json!({"body": {"message": {"issue_id": 1, "content": "x"}, "issue": {"status_id": 5}}}),
-        );
-        assert_eq!(code("helpdesk", true, top), "broker_invalid_call");
         assert_eq!(
-            code(
-                "helpdesk",
-                true,
-                rest("POST", "/helpdesk/email_note.json", json!({"body": "x"}))
-            ),
+            code(true, rest("POST", "/things.json", json!({"body": "x"}))),
             "broker_invalid_call"
         );
-        let ok = rest(
-            "GET",
-            "/helpdesk_tickets/3.json",
-            json!({"query": {"include": "journal_messages"}}),
-        );
-        assert_eq!(code("helpdesk", false, ok), "ok");
+        let get = |q: Value| rest("GET", "/things/3.json", json!({"query": q}));
+        assert_eq!(code(false, get(json!({"include": "parts"}))), "ok");
         for q in [
             json!({"_method": "DELETE"}),
             json!({"key": "k"}),
             json!({"include[]": "x"}),
             json!({"include": {"a": 1}}),
         ] {
-            let r = rest("GET", "/helpdesk_tickets/3.json", json!({"query": q}));
-            assert_eq!(code("helpdesk", false, r), "broker_invalid_call");
+            assert_eq!(code(false, get(q.clone())), "broker_invalid_call", "{q}");
         }
-        let body = rest("GET", "/tags.json", json!({"body": {"tag": {"name": "x"}}}));
         assert_eq!(
-            code("tags", false, body),
+            code(
+                false,
+                rest(
+                    "GET",
+                    "/things/3.json",
+                    json!({"body": {"thing": {"name": "x"}}})
+                )
+            ),
             "broker_invalid_call",
             "a GET carries no body"
         );
-        let t = rest(
-            "PUT",
-            "/checklists/7.json",
-            json!({"body": {"checklist": {"is_done": true, "position": 1}}}),
+    }
+
+    #[test]
+    fn rest_arrays_repeat_a_parameter_only_where_it_ends_in_brackets_and_empty_ones_still_count() {
+        let put = |body: Value| rest("PUT", "/records/9.json", json!({"body": body}));
+        assert_eq!(
+            code(
+                true,
+                put(json!({"record": {"tag_list": ["a"], "add_tag_list": []}}))
+            ),
+            "ok"
         );
-        assert_eq!(code("checklists", true, t), "broker_invalid_call");
+        for bad in [
+            json!({"record": {"status_id": 3}}),
+            json!({"record": {"status_id": []}}),
+            json!({"record": {"tag_list": "a"}}),
+            json!({"record": {"notes": "x", "tag_list": ["a"]}}),
+        ] {
+            assert_eq!(code(true, put(bad.clone())), "broker_invalid_call", "{bad}");
+        }
+        let find = |q: Value| rest("GET", "/records.json", json!({"query": q}));
+        let ok = json!({"f[]": ["a", "b"], "op[tags]": "=", "v[tags][]": ["x", "y"], "limit": 1});
+        assert_eq!(code(false, find(ok)), "ok");
+        for q in [
+            json!({"f[]": ["a"], "op[subject]": "~"}),
+            json!({"project_id": 1}),
+            json!({"limit": [1, 2]}),
+            json!({"f[]": [{"a": 1}]}),
+        ] {
+            assert_eq!(code(false, find(q.clone())), "broker_invalid_call", "{q}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_cannot_open_what_the_host_never_allows() {
+        let ok = json!([{"method": "GET", "path": "/things/:id.json", "query": ["limit", "f[]"], "body": []}]);
+        assert_eq!(validate_rest("demo", &ok).unwrap().len(), 1);
+        assert!(validate_rest("demo", &Value::Null).unwrap().is_empty());
+        for bad in [
+            json!([{"method": "GET", "path": "/things/:id.json", "query": ["key"]}]),
+            json!([{"method": "POST", "path": "/things.json", "body": ["_method"]}]),
+            json!([{"method": "POST", "path": "/things.json", "body": ["key.x"]}]),
+            json!([{"method": "PATCH", "path": "/things.json"}]),
+            json!([{"method": "GET", "path": "things.json"}]),
+            json!([{"method": "GET", "path": "/things"}]),
+            json!([{"method": "GET", "path": "/../admin.json"}]),
+            json!([{"method": "GET", "path": "/things.json?x=1"}]),
+            json!([{"method": "GET", "path": "/things.json", "query": ["a b"]}]),
+            json!({"method": "GET"}),
+        ] {
+            assert_eq!(
+                validate_rest("demo", &bad).unwrap_err().code,
+                "invalid_extension_declaration",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

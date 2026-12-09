@@ -21,10 +21,16 @@ REPLY_INPUTS = [
 ]
 
 
-def cmd(name, summary, permission, access, inputs):
+def cmd(name, summary, permission, access, inputs, **extra):
     return {"name": "helpdesk." + name, "summary": summary, "permission": "helpdesk." + permission, "access": access,
-            "broker_reads": True, "inputs": inputs}
+            "broker_reads": True, "inputs": inputs, **extra}
 
+
+REST = [
+    {"method": "GET", "path": "/helpdesk_tickets/:id.json", "query": ["include"]},
+    {"method": "POST", "path": "/helpdesk/email_note.json",
+     "body": ["message.issue_id", "message.content", "message.status_id", "attachments[].token"]},
+]
 
 CMDS = [
     cmd("ticket", "Helpdesk ticket of an Issue: Customer, source, addresses, Messages (read only)", "read", "read", [ID]),
@@ -32,7 +38,9 @@ CMDS = [
     cmd("reply_preview", "Review of a Reply: the exact text, the expected recipient and a review token (sends nothing)",
         "read", "read", REPLY_INPUTS),
     cmd("reply", "Send a Reply by email to the ticket's Customer; needs the review token of reply_preview", "reply", "write",
-        REPLY_INPUTS + [{"name": "review", "type": "string", "required": True, "description": "review token from helpdesk.reply_preview"}]),
+        REPLY_INPUTS + [{"name": "review", "type": "string", "required": True, "description": "review token from helpdesk.reply_preview"}],
+        caveats=["Answers accepted:true, verified:false: read helpdesk.timeline to confirm it was sent.",
+                 "The Server picks the recipients; an unanswered request is ambiguous_write and is never retried."]),
 ]
 
 
@@ -222,7 +230,7 @@ def main():
         if m == "initialize":
             send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": VERSION}})
         elif m == "commands":
-            send({"id": msg["id"], "result": {"commands": CMDS}})
+            send({"id": msg["id"], "result": {"commands": CMDS, "rest": REST}})
         elif m == "execute":
             p = msg["params"]
             try:

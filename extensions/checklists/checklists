@@ -20,6 +20,14 @@ def cmd(name, summary, access, inputs, **extra):
             "inputs": inputs, **extra}
 
 
+REST = [
+    {"method": "GET", "path": "/issues/:id/checklists.json"},
+    {"method": "GET", "path": "/checklists/:id.json"},
+    {"method": "POST", "path": "/issues/:id/checklists.json", "body": ["checklist.subject"]},
+    {"method": "PUT", "path": "/checklists/:id.json", "body": ["checklist.subject", "checklist.is_done"]},
+    {"method": "DELETE", "path": "/checklists/:id.json"},
+]
+
 CMDS = [
     cmd("list", "Checklist items of an issue, ordered by position, sections marked", "read", [ISSUE]),
     cmd("done", "Mark a checklist item done (Server needs edit_checklists)", "write", [ITEM]),
@@ -144,7 +152,7 @@ def main():
         if m == "initialize":
             send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": VERSION}})
         elif m == "commands":
-            send({"id": msg["id"], "result": {"commands": CMDS}})
+            send({"id": msg["id"], "result": {"commands": CMDS, "rest": REST}})
         elif m == "execute":
             p = msg["params"]
             try:

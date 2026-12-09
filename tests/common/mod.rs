@@ -49,6 +49,11 @@ pub struct Stand {
 
 impl Stand {
     pub fn new(name: &str, ext_path: &str) -> Stand {
+        Stand::new_env(name, ext_path, &[])
+    }
+
+    /// Like `new`, with extra environment variables for the mock Server (`MOCK_NO_TAGS=1`, ...).
+    pub fn new_env(name: &str, ext_path: &str, env: &[(&str, &str)]) -> Stand {
         let id = format!(
             "ext-{name}-{}-{}",
             std::process::id(),
@@ -62,6 +67,7 @@ impl Stand {
             .arg(script)
             .env("MOCK_API_KEY", "k3y")
             .env("MOCK_LABEL", "")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .spawn()
             .expect("python3 starts the mock");

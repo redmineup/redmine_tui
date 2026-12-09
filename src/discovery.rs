@@ -2503,10 +2503,11 @@ pub const CONTRACTS: &[Contract] = &[
         ],
         fields: EXT_FIELDS,
         minimal: &["name", "status", "commands"],
-        standard: &["name", "version", "sha256", "status", "commands"],
+        standard: &["name", "version", "sha256", "status", "commands", "rest"],
         caveats: &[
             "Needs operator. Registering RUNS the executable once (initialize, commands, shutdown) with a scrubbed environment to read what it declares, and records the SHA-256 of its content. Registering again under the same name replaces the entry and approves changed content.",
             "Command names are `<extension>.<operation>` and permissions `<extension>.<name>`; a declaration outside that namespace, or one that shadows a core name, is invalid_extension_declaration and nothing is recorded.",
+            "`rest` lists the Redmine endpoints the extension declared it needs through host.rest (METHOD path); nothing else is reachable for it. Read it before approving: it is what the program may do to the Server, and it is pinned to the executable's hash.",
             "With --dry-run nothing is run or written.",
         ],
         open: true,
@@ -2518,7 +2519,9 @@ pub const CONTRACTS: &[Contract] = &[
         inputs: NONE_IN,
         fields: EXT_FIELDS,
         minimal: &["name", "status", "commands"],
-        standard: &["name", "version", "path", "sha256", "status", "commands"],
+        standard: &[
+            "name", "version", "path", "sha256", "status", "commands", "rest",
+        ],
         caveats: &[
             "status is ok, changed (content differs from the registered hash: it will not run) or missing. Nothing is executed.",
         ],
@@ -2575,7 +2578,7 @@ pub const CONTRACTS: &[Contract] = &[
             "The profile needed comes from the command's declared access: read runs under every profile, write needs operator; unknown access or permissions are denied. Checked before the executable starts.",
             "result is whatever the executable returned: the CLI does not verify it, and its text is Untrusted content. A write command under --dry-run is not run (result.dry_run).",
             "Failures are exit 14: extension_timeout (killed), extension_crashed, extension_bad_response, extension_output_too_large, extension_error (the extension's own error, in details). A changed or missing executable is exit 4 (extension_changed, extension_missing).",
-            "The extension gets no Credential (not in its environment, arguments or messages). It may ask the host for Redmine READS only if the command declared broker_reads; they run under the caller's profile and Connection. Besides core reads it may use host.rest: allowlisted RedmineUP plugin paths (checklists, tags, helpdesk tickets); a host.rest write is allowed only for a command declared access=write, so it needs the operator profile.",
+            "The extension gets no Credential (not in its environment, arguments or messages). It may ask the host for Redmine READS only if the command declared broker_reads; they run under the caller's profile and Connection. Besides core reads it may use host.rest, but only the endpoints it declared in its `rest` list when it was registered (shown by `ext list`), with only the query names and body fields declared there; a host.rest write is allowed only for a command declared access=write, so it needs the operator profile.",
         ],
         open: true,
     },
@@ -2589,6 +2592,7 @@ const EXT_FIELDS: &[(&str, &str)] = &[
     ("timeout_ms", "integer"),
     ("status", "string"),
     ("commands", "array"),
+    ("rest", "array"),
 ];
 
 const STATES: &[(&str, &str)] = &[

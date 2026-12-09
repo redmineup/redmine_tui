@@ -2,7 +2,9 @@
 """Tags extension (namespace `tags`) for the RedmineUP Tags plugin; protocol 1, see docs/adr/0013-extension-protocol.md.
 All Server access goes through the host (`host.call` with `params.rest`): no credentials, no network here.
 Every write is re-read and reports `verified`. Everything except `tags.list` with a kind needs a Redmine administrator.
-Tags on an issue are not in the plugin's JSON API, so there is no command for them."""
+Tags on an issue are not in the plugin's JSON API (nor in the issue JSON): `tags.set` writes them with the plugin's issue params
+(tag_list, add_tag_list, remove_tag_list) and checks the result through the `issue_tags` filter of /issues.json, `tags.find` lists
+issues by tag through the same filter. Tagging an issue needs the right to edit it (and to create tags, for a new name)."""
 import json
 import sys
 
@@ -19,6 +21,18 @@ def cmd(name, summary, access, inputs, **extra):
             "inputs": inputs, **extra}
 
 
+# What this extension needs from the host (`host.rest`), declared at registration and pinned by the executable's hash.
+REST = [
+    {"method": "GET", "path": "/tags.json", "query": ["limit", "offset", "kind"]},
+    {"method": "GET", "path": "/tags/:id.json"},
+    {"method": "POST", "path": "/tags.json", "body": ["tag.name", "tag.color"]},
+    {"method": "PUT", "path": "/tags/:id.json", "body": ["tag.name", "tag.color"]},
+    {"method": "DELETE", "path": "/tags/:id.json"},
+    {"method": "GET", "path": "/issues.json",
+     "query": ["f[]", "op[issue_id]", "v[issue_id][]", "op[status_id]", "op[issue_tags]", "v[issue_tags][]", "limit", "offset"]},
+    {"method": "PUT", "path": "/issues/:id.json", "body": ["issue.tag_list[]", "issue.add_tag_list[]", "issue.remove_tag_list[]"]},
+]
+
 CMDS = [
     cmd("list", "List tags with usage counts (kind: issue, contact, ...; no kind needs an administrator)", "read",
         [{"name": "kind", "type": "string", "required": False, "description": "tag kind, e.g. issue"},
@@ -28,6 +42,18 @@ CMDS = [
     cmd("create", "Create a tag (administrator)", "write", [NAME_IN, COLOR]),
     cmd("rename", "Rename a tag or change its color (administrator)", "write", [ID, dict(NAME_IN, required=False), COLOR]),
     cmd("delete", "Delete a tag and remove it everywhere (administrator)", "write", [ID], destructive=True),
+    cmd("set", "Set, add or remove the tags of one issue (names separated by commas); verified through the issue_tags filter", "write",
+        [{"name": "issue_id", "type": "integer", "required": True, "description": "issue id"},
+         {"name": "tag_list", "type": "string", "required": False, "description": "replace the issue's tags; none clears"},
+         {"name": "add_tag_list", "type": "string", "required": False, "description": "tags to add"},
+         {"name": "remove_tag_list", "type": "string", "required": False, "description": "tags to remove"}],
+        caveats=["The issue JSON has no tags, so `issue get` cannot show them; read `verified` (`unknown` = the Server ignores the issue_tags filter, the Tags plugin is missing) and confirm with tags.find.",
+                 "tag_list confirms the named tags only; an older extra tag would not be seen.",
+                 "A new tag name needs the right to create tags; to create an issue with tags, create it first, then tags.set."]),
+    cmd("find", "List issues that carry any of the given tags (any status)", "read",
+        [{"name": "tag", "type": "string", "required": True, "description": "tag names separated by commas (any of)"},
+         {"name": "limit", "type": "integer", "required": False, "description": "page size"},
+         {"name": "offset", "type": "integer", "required": False, "description": "rows to skip"}]),
 ]
 
 
@@ -126,7 +152,84 @@ def delete(args):
     return {"id": tag_id, "deleted": gone, "verified": gone}
 
 
-DISPATCH = {"tags.list": list_tags, "tags.get": lambda a: {"tag": show(need_int(a, "id"))}, "tags.create": create,
+def names(args, key, allow_none=False):
+    v = args.get(key)
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise Fail("invalid_arguments", "%s must be a string of names separated by commas" % key)
+    if v.strip() == "none":
+        if allow_none:
+            return []
+        raise Fail("invalid_arguments", "%s: none only clears, use tag_list" % key)
+    out = []
+    for t in (x.strip() for x in v.split(",")):
+        if not t:
+            raise Fail("invalid_arguments", "%s '%s': empty tag name" % (key, v))
+        if t.lower() not in [o.lower() for o in out]:
+            out.append(t)
+    return out
+
+
+def issues_with(filters):
+    """Total of `/issues.json` for the given (field, operator, values) filters, any status."""
+    fs = [("status_id", "*", [])] + filters
+    query = {"f[]": [f[0] for f in fs], "limit": 1}
+    for name, op, vals in fs:
+        query["op[%s]" % name] = op
+        if vals:
+            query["v[%s][]" % name] = vals
+    return rest("GET", "/issues.json", query).get("total_count", 0)
+
+
+def set_tags(args):
+    issue_id = need_int(args, "issue_id")
+    sent = {}
+    for key in ("tag_list", "add_tag_list", "remove_tag_list"):
+        v = names(args, key, key == "tag_list")
+        if v is not None:
+            sent[key] = v
+    if not sent:
+        raise Fail("invalid_arguments", "give tag_list, add_tag_list and/or remove_tag_list")
+    rest("PUT", "/issues/%d.json" % issue_id, body={"issue": sent})  # answers 204; the issue JSON has no tags to re-read
+    one = lambda extra: issues_with([("issue_id", "=", [str(issue_id)])] + extra) > 0
+    # A Server that ignores the filter (no Tags plugin) would answer "found" for everything: a tag that cannot exist must not be found.
+    if one([("issue_tags", "=", ["\u0001no such tag"])]):
+        return {"issue_id": issue_id, "sent": sent, "verified": "unknown",
+                "note": "the Server ignores the issue_tags filter (Tags plugin missing?), the write cannot be checked"}
+    bad = []
+    for key, tags in sent.items():
+        if key == "tag_list" and not tags:
+            ok = one([("issue_tags", "!*", [])])
+            bad += [] if ok else [key]
+        for t in tags:
+            ok = one([("issue_tags", "!" if key == "remove_tag_list" else "=", [t])])
+            if not ok and key not in bad:
+                bad.append(key)
+    out = {"issue_id": issue_id, "sent": sent, "verified": not bad}
+    if bad:
+        out["mismatched"] = bad
+    elif "tag_list" in sent and sent["tag_list"]:
+        out["note"] = "the named tags are present; an older extra tag would not be seen"
+    return out
+
+
+def find(args):
+    tags = names(args, "tag")
+    if not tags:
+        raise Fail("invalid_arguments", "tag must name at least one tag")
+    query = {"f[]": ["status_id", "issue_tags"], "op[status_id]": "*", "op[issue_tags]": "=", "v[issue_tags][]": tags}
+    if args.get("limit") is not None:
+        query["limit"] = need_int(args, "limit")
+    if args.get("offset") is not None:
+        query["offset"] = need_int(args, "offset", 0)
+    d = rest("GET", "/issues.json", query)
+    rows = [{"id": i.get("id"), "subject": i.get("subject"), "status": (i.get("status") or {}).get("name")} for i in d.get("issues", [])]
+    return {"issues": rows, "total_count": d.get("total_count"), "offset": d.get("offset"), "limit": d.get("limit"),
+            "untrusted": ["issues[].subject"]}
+
+
+DISPATCH = {"tags.set": set_tags, "tags.find": find, "tags.list": list_tags, "tags.get": lambda a: {"tag": show(need_int(a, "id"))}, "tags.create": create,
             "tags.rename": rename, "tags.delete": delete}
 
 
@@ -143,7 +246,7 @@ def main():
         if m == "initialize":
             send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": VERSION}})
         elif m == "commands":
-            send({"id": msg["id"], "result": {"commands": CMDS}})
+            send({"id": msg["id"], "result": {"commands": CMDS, "rest": REST}})
         elif m == "execute":
             p = msg["params"]
             try:

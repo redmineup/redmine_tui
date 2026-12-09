@@ -120,3 +120,116 @@ fn bad_arguments_make_no_writes() {
     }
     assert!(s.writes().is_empty(), "{:?}", s.writes());
 }
+
+// ---- tags on an issue: tags.set / tags.find ----
+
+fn found(s: &Stand, tag: &str) -> Vec<i64> {
+    s.ext("readonly", "tags.find", json!({"tag": tag})).result()["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[test]
+fn tags_set_writes_the_plugin_params_and_is_checked_through_the_filter() {
+    let s = stand();
+    let r = s
+        .ext(
+            "operator",
+            "tags.set",
+            json!({"issue_id": 2, "tag_list": "backend, docs"}),
+        )
+        .result();
+    assert_eq!(r["verified"], true, "{r}");
+    assert_eq!(
+        s.writes().last().unwrap().2,
+        json!({"issue": {"tag_list": ["backend", "docs"]}}),
+        "names are split and trimmed, nothing else is sent"
+    );
+    assert_eq!(found(&s, "docs"), [2]);
+    for (key, val) in [("add_tag_list", "idea"), ("remove_tag_list", "docs")] {
+        let r = s
+            .ext("operator", "tags.set", json!({"issue_id": 2, key: val}))
+            .result();
+        assert_eq!(r["verified"], true, "{key}: {r}");
+    }
+    assert_eq!(found(&s, "idea,backend"), [2]);
+    assert!(found(&s, "docs").is_empty(), "removed");
+    let r = s
+        .ext(
+            "operator",
+            "tags.set",
+            json!({"issue_id": 2, "tag_list": "none"}),
+        )
+        .result();
+    assert_eq!(r["verified"], true, "{r}");
+    assert!(found(&s, "backend,idea").is_empty(), "cleared");
+}
+
+#[test]
+fn tags_set_is_unknown_when_the_server_ignores_the_filter() {
+    let s = Stand::new_env(
+        "tags",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/extensions/tags/tags"),
+        &[("MOCK_NO_TAGS", "1")],
+    );
+    let r = s
+        .ext(
+            "operator",
+            "tags.set",
+            json!({"issue_id": 2, "tag_list": "backend"}),
+        )
+        .result();
+    assert_eq!(r["verified"], "unknown", "{r}");
+}
+
+#[test]
+fn tags_set_needs_operator_and_bad_names_make_no_write() {
+    let s = stand();
+    for profile in ["readonly", "developer"] {
+        assert_ne!(
+            s.ext(profile, "tags.set", json!({"issue_id": 2, "tag_list": "a"}))
+                .code,
+            0,
+            "{profile}"
+        );
+    }
+    for args in [
+        json!({"issue_id": 2}),
+        json!({"issue_id": 2, "tag_list": "a,,b"}),
+        json!({"issue_id": 2, "add_tag_list": "none"}),
+        json!({"issue_id": 0, "tag_list": "a"}),
+        json!({"issue_id": 2, "tag_list": 5}),
+    ] {
+        assert_ne!(
+            s.ext("operator", "tags.set", args.clone()).code,
+            0,
+            "{args}"
+        );
+    }
+    assert!(s.writes().is_empty(), "{:?}", s.writes());
+}
+
+#[test]
+fn the_extension_declares_what_it_reaches_and_brings_its_own_help() {
+    let s = stand();
+    let l = s.run(&["ext", "list", "--format", "json"]);
+    assert_eq!(l.code, 0, "{}", l.stderr);
+    let rest = l.json()["data"][0]["rest"].clone();
+    let rest: Vec<&str> = rest
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert!(rest.contains(&"PUT /issues/:id.json") && rest.contains(&"GET /tags.json"));
+    assert!(!rest.iter().any(|r| r.contains("helpdesk")));
+    let sc = s.run(&["schema", "tags.set", "--format", "json"]);
+    let c = sc.json()["data"]["caveats"].to_string();
+    assert!(
+        c.contains("issue get") && c.contains("verified"),
+        "the extension's own caveats are in the schema: {c}"
+    );
+}

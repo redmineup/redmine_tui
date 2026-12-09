@@ -300,13 +300,17 @@ Several read Operations run in one CLI call, each with its own result in input o
 _Avoid_: bulk (bulk implies writes), transaction
 
 **Extension executable**:
-An external program the operator registered by absolute path (`ext register`), whose declared commands (`<name>.<op>`, permission `<name>.<perm>`) join `commands` and `schema` and run through `ext run` under a **Profile**, with no **Credential** and a scrubbed environment. It speaks the line-based JSON protocol of ADR-0013 and may ask the host for Redmine reads (the **request broker**), never writes. Not a Redmine **Extension**.
+An external program the operator registered by absolute path (`ext register`). It declares itself: its commands (`<name>.<op>`, permission `<name>.<perm>`, own `caveats`) join `commands`, `schema` and the help only while it is registered, and the Redmine endpoints it needs (`rest`, shown at registration and pinned to its hash); the core knows no extension by name. It runs through `ext run` under a **Profile**, with no **Credential** and a scrubbed environment, speaks the line-based JSON protocol of ADR-0013, may ask the host for Redmine reads (the **request broker**) and for the endpoints it declared (`host.rest`, writes only for a command declared `access: write`). Not a Redmine **Extension**.
 _Avoid_: plugin, extension (alone: that is a RedmineUP plugin on the Server), add-on
+
+**Config directory**:
+The one directory holding `config.toml` (the **Connections**, the active one), the local database and the extension registry: `REDMINE_TUI_CONFIG_DIR`, else `~/.config/redmine-tui`. The same for the TUI, the CLI and Agents, in and out of Herdr; Herdr is never asked for it (ADR-0014).
+_Avoid_: plugin config dir, herdr config
 
 ### Deferred (decided, not built)
 
 **Extension**:
-A RedmineUP plugin installed on the Server (Helpdesk, Checklists, Tags); not supported at present.
+A RedmineUP plugin installed on the Server (Helpdesk, Checklists, Tags). Supported through **Extension executables**, not in the TUI.
 _Avoid_: plugin (ambiguous with Herdr plugins), addon
 
 **Helpdesk ticket**:
@@ -322,5 +326,5 @@ An editable Note summarising an Agent session's work, posted only after confirma
 _Avoid_: report, status update
 
 **Checklist item**, **Tag**:
-Extension data on an Issue: items whose done state can be toggled, and labels that can be attached or removed.
+Extension data on an Issue: items whose done state can be toggled, and labels that can be attached or removed. Both exist as **Extension executables** (CLI only); a Tag is not in the issue JSON, so a Tag write is checked through the `issue_tags` filter.
 _Avoid_: subtask, label

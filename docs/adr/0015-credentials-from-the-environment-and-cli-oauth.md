@@ -26,3 +26,7 @@ A headless host (container, CI, a runner that confines an Agent) has no OS keyri
 - The TUI and Herdr plugin are unchanged except that they also honour these variables and the file store (the same `Client` is used); nothing else about them moved.
 - The Agent boundary is unchanged: an Agent that can read its own environment can read these variables, exactly as it could run `--store-secret` readers today. The runner must keep Credentials out of the Agent's environment (docs/security.md).
 - Verified against the mock Redmine only; OAuth against a real Redmine 6.1 is not verified (docs/compat-matrix.md).
+
+## Addendum: names
+
+The OS keyring service is `redmine-tui` (it was `herdr-redmine`); reads fall back to the old service so stored secrets survive, writes use the new one. The product-level variables are `REDMINE_TUI_*` (`REDMINE_TUI_CONFIG_DIR`, `REDMINE_TUI_SECRET_FILE`, `REDMINE_TUI_PROFILE`); the `HERDR_*` ones are Herdr's own and are read only for the optional Herdr mode (ADR-0014).

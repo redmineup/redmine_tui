@@ -2,7 +2,7 @@
 
 Terms are defined in [GLOSSARY.md](../GLOSSARY.md); decisions behind the non-obvious choices are in [docs/adr](./adr). This file shows how the terms fit together: who owns what, how things change over time, and the rules that must always hold.
 
-Helpdesk (tickets, customer email), Checklists and Tags exist as **Extension executables** in `extensions/` (CLI only, registered with `ext register`, ADR-0013); the TUI does not show them yet. Agile is deferred. They are described in section 9 so the model stays ready for them.
+Helpdesk (tickets, customer email), Checklists and Tags exist as **Extension executables** in `extensions/` (CLI only, registered with `ext register`, ADR-0013): each declares its own commands, help and Redmine endpoints, and the core knows none of them by name; the TUI does not show them yet. Agile is deferred. They are described in section 9 so the model stays ready for them.
 
 ## 1. Bounded areas
 

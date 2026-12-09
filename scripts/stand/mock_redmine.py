@@ -59,6 +59,17 @@ def gen(n):
     return issue(n, f"Issue {n}", "Closed" if n % 10 == 0 else "New", "x")
 def listed(offset, limit):
     return [gen(n) for n in range(offset + 1, min(offset + limit, TOTAL) + 1)]
+# redmineup_tags: tags per issue id (not part of the issue JSON, like the plugin); MOCK_NO_TAGS=1 = the plugin is absent, so
+# the issue_tags filter is silently ignored, as Redmine does with a filter it does not know.
+TAGGED = {}
+NO_TAGS = os.environ.get("MOCK_NO_TAGS") == "1"
+def tag_apply(i, f):
+    cur = TAGGED.get(i["id"], [])
+    if "tag_list" in f: cur = list(f["tag_list"] if isinstance(f["tag_list"], list) else [t for t in str(f["tag_list"]).split(",") if t])
+    cur = cur + [t for t in f.get("add_tag_list", []) if t not in cur]
+    cur = [t for t in cur if t not in f.get("remove_tag_list", [])]
+    if cur: TAGGED[i["id"]] = cur
+    else: TAGGED.pop(i["id"], None)
 def matches(i, f):
     """Subset of Redmine's f[]/op[]/v[] semantics: status_id (o/c/*/=), assigned_to_id (=, me, !*), tracker_id, priority_id, parent_id, subject ~, updated_on/created_on (>=, <=, ><, =), project_id."""
     for name, (op, vals) in f.items():
@@ -80,6 +91,11 @@ def matches(i, f):
             ok = {">=": d >= vals[0], "<=": d <= vals[0], "=": d == vals[0], "><": vals[0] <= d <= vals[-1]}.get(op, False)
         elif name == "project_id":
             ok = str(i["project"]["id"]) in vals
+        elif name == "issue_id":
+            ok = str(i["id"]) in vals
+        elif name == "issue_tags" and not NO_TAGS:
+            have = TAGGED.get(i["id"], [])
+            ok = {"=": any(v in have for v in vals), "!": not any(v in have for v in vals), "*": bool(have), "!*": not have}.get(op, True)
         else:
             ok = True
         if not ok: return False
@@ -92,6 +108,7 @@ def filtered(q):
         f = {"status_id": ("o", []), "assigned_to_id": ("=", ["me"])} if q["query_id"][0] == "7" else {"status_id": ("o", [])}
     if f and "project_id" in q and q["project_id"][0].isdigit(): f["project_id"] = ("=", q["project_id"])  # only for f[] requests: the TUI smoke expects the unfiltered 300
     rows = [gen(n) for n in range(1, TOTAL + 1)]
+    if f: rows += [v for k, v in sorted(ISSUES.items()) if k > 1000]  # issues created through the mock (filtered requests only: the unfiltered list stays the fixed 300)
     rows = [i for i in rows if matches(i, f)] if (f or "query_id" in q) else rows
     s = q.get("sort", [""])[0]
     if s and (f or "query_id" in q):  # the TUI smoke expects id order, so sorting only applies to f[]/query requests
@@ -260,7 +277,9 @@ def apply(i, f):
             if k == "status_id": js.append({"id": 9500 + NEXT["relation"], "created_on": "2026-03-02T10:00:00Z", "user": {"id": 5, "name": "Mock User"}, "notes": "", "details": [{"property": "attr", "name": "status_id", "new_value": str(v)}]}); NEXT["relation"] += 1
         elif k in ("subject", "description", "start_date", "due_date", "estimated_hours", "done_ratio", "is_private"): i[k] = v
         elif k == "uploads": attach_uploads(i, v)
+        elif k in ("tag_list", "add_tag_list", "remove_tag_list"): pass  # applied below, once
         elif k == "custom_fields": i["custom_fields"] = [{"id": c["id"], "name": f"Field {c['id']}", "value": c["value"]} for c in v]
+    if any(k in f for k in ("tag_list", "add_tag_list", "remove_tag_list")): tag_apply(i, f)
     i["updated_on"] = "2026-01-02T10:00:00Z"
     return None
 

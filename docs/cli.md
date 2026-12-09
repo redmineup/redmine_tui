@@ -164,33 +164,19 @@ redmine_tui ext list                                                          # 
 
 A read command runs under any profile, a write needs `operator`; the host checks that before it starts the program, with no Credential in its environment, arguments or messages. It is killed at its deadline (default 10 s) and a crash, bad JSON or oversized output is exit 14 with a stable code. If the file changes after registration it is not run (`extension_changed`) until you inspect it and register it again. A command that declared `broker_reads` may ask the host for Redmine reads under your profile; brokered writes do not exist yet. The protocol is documented in [ADR-0013](./adr/0013-extension-protocol.md) and exercised by `scripts/stand/mock_extension.py`.
 
-## Extensions for RedmineUP plugins
+## Extensions
 
-`extensions/tags/tags`, `extensions/checklists/checklists` and `extensions/helpdesk/helpdesk` (Python 3, standard library only) are extension executables for the Tags, Checklists and Helpdesk plugins. They reach the Server only through the host (`host.call` with `rest`, ADR-0013 addendum): no Credential, no HTTP of their own. Register each by absolute path:
+The core knows no extension by name. An extension executable (ADR-0013) is registered by absolute path and **declares everything about itself** when it is registered: its commands (`<name>.<op>`, with inputs and `caveats`, its own help), and the Redmine endpoints it needs from the host (`rest`: method, path, the query names and request-body fields it may send). Until it is registered its commands do not exist in `commands`, `schema` or `--help`; once registered they do, and `schema <command>` carries the extension's own caveats. `ext register` prints the `rest` scope it declared (`ext list` shows it later): that is what the program may do to the Server, so read it before you approve; it is pinned to the executable's hash and a changed file is not run until it is registered again. Nothing outside that declaration is reachable, whatever the program asks for; the host also refuses `key`, `api_key`, `_method`, `format`, `callback` and paths that do not end in `.json`.
 
 ```sh
-redmine_tui --profile operator ext register checklists "$PWD/extensions/checklists/checklists"
-redmine_tui commands --resource checklists
-redmine_tui ext run checklists.list --args '{"issue_id":40}'
+redmine_tui --profile operator ext register NAME /absolute/path/to/executable
+redmine_tui ext list                    # status, commands, rest
+redmine_tui commands --resource NAME
+redmine_tui schema NAME.operation
+redmine_tui ext run NAME.operation --args '{"id":1}'
 ```
 
-| Command | Access | What it does | Caveats |
-|---|---|---|---|
-| `tags.list`, `tags.get` | read | Tags with usage counts; one tag | Administrator, except `list` with a `kind` |
-| `tags.create`, `tags.rename` | write | Create a tag; change name and/or color | Administrator; `verified` from a re-read |
-| `tags.delete` | write, destructive | Delete a tag everywhere | Administrator; `verified` when the re-read is `not_found` |
-| `checklists.list` | read | Items by position, sections marked (`kind`), `progress` | Item text is Untrusted content |
-| `checklists.done`, `undone` | write | Set `is_done` only | Server needs `edit_checklists` |
-| `checklists.add`, `update` | write | Append an item; change an item's `subject` | `verified` from a re-read; no position or section control |
-| `checklists.delete` | write, destructive | Delete an item | `verified` when the re-read is `not_found` |
-| `helpdesk.ticket` | read | Customer, source, addresses, Messages (Direction, no bodies) | Not a ticket (or plugin absent): `is_ticket:false`, not an error |
-| `helpdesk.timeline` | read | Journals oldest first, each a `message`, `internal_note` or `change` | Bodies, names and addresses are Untrusted content |
-| `helpdesk.reply_preview` | read | The exact text, the *expected* recipient and a `review` token; sends nothing | The Server picks the recipients |
-| `helpdesk.reply` | write | One `POST /helpdesk/email_note.json` (`message.issue_id/content/status_id`, uploads) | Needs the token of a preview over the same text; returns `accepted:true, verified:false`, read `helpdesk.timeline` to confirm; unanswered is `ambiguous_write`, never retried |
-
-Writes need `operator`. Every tags and checklists write re-reads the Server copy and reports `verified`. The `review` token only guards against sending text that was not previewed; it does not prove a person looked at it (`docs/security.md`).
-
-Limits: no issue tags (the plugin has no issue JSON for them); no Helpdesk To/CC/BCC (ADR-0003); no Helpdesk internal-note creation; checklist done needs `edit_checklists` because the plugin's `/done` action is not API-reachable; tags need a Redmine administrator. Tests: `tests/ext_*.rs`.
+Extensions shipped in this repository live in `extensions/<name>/`, each with its own README (what it does, its commands, its limits). Writes of an extension need `operator`. Tests: `tests/ext_*.rs`.
 
 ## Stands and the gate
 
@@ -198,4 +184,4 @@ Limits: no issue tags (the plugin has no issue JSON for them); no Helpdesk To/CC
 
 ## Not built yet
 
-The Agile extension. Tags on an issue need a core `--tag-list` option on `issue update` and a way to read them.
+The Agile extension.
