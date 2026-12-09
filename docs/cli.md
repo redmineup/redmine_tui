@@ -152,20 +152,6 @@ How much this saves against the raw API is measured, not assumed: `docs/benchmar
 
 ## Extensions
 
-An extension is an external program you register once; its commands then show up in `commands` and `schema` under its own name (`acme.hello`, permission `acme.read`) and run through `ext run`. The program is never found on `PATH`.
-
-```sh
-redmine_tui --profile operator ext register acme /abs/path/to/acme-extension   # runs it once, records its SHA-256
-redmine_tui commands --resource acme                                          # its commands and permissions, nothing executed
-redmine_tui schema acme.hello
-redmine_tui ext run acme.hello --args '{"who":"world"}'
-redmine_tui ext list                                                          # status ok | changed | missing
-```
-
-A read command runs under any profile, a write needs `operator`; the host checks that before it starts the program, with no Credential in its environment, arguments or messages. It is killed at its deadline (default 10 s) and a crash, bad JSON or oversized output is exit 14 with a stable code. If the file changes after registration it is not run (`extension_changed`) until you inspect it and register it again. A command that declared `broker_reads` may ask the host for Redmine reads under your profile; brokered writes do not exist yet. The protocol is documented in [ADR-0013](./adr/0013-extension-protocol.md) and exercised by `scripts/stand/mock_extension.py`.
-
-## Extensions
-
 The core knows no extension by name. An extension executable (ADR-0013) is registered by absolute path and **declares everything about itself** when it is registered: its commands (`<name>.<op>`, with inputs and `caveats`, its own help), and the Redmine endpoints it needs from the host (`rest`: method, path, the query names and request-body fields it may send). Until it is registered its commands do not exist in `commands`, `schema` or `--help`; once registered they do, and `schema <command>` carries the extension's own caveats. `ext register` prints the `rest` scope it declared (`ext list` shows it later): that is what the program may do to the Server, so read it before you approve; it is pinned to the executable's hash and a changed file is not run until it is registered again. Nothing outside that declaration is reachable, whatever the program asks for; the host also refuses `key`, `api_key`, `_method`, `format`, `callback` and paths that do not end in `.json`.
 
 ```sh
@@ -176,7 +162,7 @@ redmine_tui schema NAME.operation
 redmine_tui ext run NAME.operation --args '{"id":1}'
 ```
 
-Extensions shipped in this repository live in `extensions/<name>/`, each with its own README (what it does, its commands, its limits). Writes of an extension need `operator`. Tests: `tests/ext_*.rs`.
+To write your own, see [extensions.md](./extensions.md). Extensions shipped in this repository live in `extensions/<name>/`, each with its own README (what it does, its commands, its limits). Writes of an extension need `operator`. Tests: `tests/ext_*.rs`.
 
 ## Stands and the gate
 
@@ -184,4 +170,4 @@ Extensions shipped in this repository live in `extensions/<name>/`, each with it
 
 ## Not built yet
 
-The Agile extension.
+An extension for the Agile plugin.

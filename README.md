@@ -44,6 +44,15 @@ bin/redmine_tui commands                       # every CLI operation and the per
 
 CLI reference: [docs/cli.md](./docs/cli.md) (walkthrough), [docs/cli-contract.md](./docs/cli-contract.md) (output shapes, exit codes). Agents load [skills/redmine/SKILL.md](./skills/redmine/SKILL.md).
 
+## Extensions
+
+Plugin support is not built in: it comes from **extensions**, small registered programs that add commands (`tags.set`, `checklists.add`, `helpdesk.reply`, ...) with the same policy profiles and output as the core. Three RedmineUP plugins are covered in [`extensions/`](./extensions) (Tags, Checklists, Helpdesk), and you can write one for any Redmine plugin in an afternoon: [docs/extensions.md](./docs/extensions.md) is the guide, [`extensions/example`](./extensions/example) a 30-line starting point.
+
+```sh
+redmine_tui --profile operator ext register tags "$PWD/extensions/tags/tags"
+redmine_tui ext run tags.find --args '{"tag":"urgent"}'
+```
+
 ## Where settings and credentials live
 
 | What | Where |
