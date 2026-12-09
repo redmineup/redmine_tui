@@ -23,6 +23,19 @@ The TUI and the CLI are the product and share one config. Running as a Herdr plu
 
 Terms (Server, Connection, Association, Context, Refusal, ...) are defined in [GLOSSARY.md](./GLOSSARY.md). Agent instructions for working on this repository: [AGENTS.md](./AGENTS.md).
 
+## Screenshots
+
+Fictional demo data (a made-up IT studio on a Redmine 7 with RedmineUP plugins), real TUI.
+
+![Issue list and the issue overview](docs/screenshots/issue-overview.png)
+
+| | |
+|---|---|
+| ![Conversation tab](docs/screenshots/issue-conversation.png) | ![Project tree picker](docs/screenshots/project-picker.png) |
+| Comments of the selected issue | Pick a project from the tree |
+| ![Subject search](docs/screenshots/search.png) | ![Status filter](docs/screenshots/status-filter.png) |
+| Search by issue number or subject | Filter by status |
+
 ## Build
 
 Requires a Rust toolchain (`rust-toolchain.toml` pins `stable`, edition 2024) and, on Linux, `pkg-config` and `libdbus-1-dev` (keyring).
