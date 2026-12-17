@@ -5,7 +5,7 @@ Decision: [ADR-0016](../../docs/adr/0016-extensions-declare-screens.md). Read it
 
 ## Already done (do not redo)
 - CLI extension `extensions/agile/agile` (Python, protocol 1): `agile.sprints|sprint|sprint_create|sprint_update|sprint_delete|card|card_set|timeline`. README: `extensions/agile/README.md`. Tests: `tests/ext_agile.rs`. Mock Redmine with Agile routes: `scripts/stand/mock_redmine.py` (`# --- agile ---`).
-- Plugin source (read only) for real behaviour: `/Users/bkv/dev/plugins/redmine_agile` (`lib/redmine_agile/charts/*.rb` shows how the plugin computes burndown, burnup, velocity, cumulative flow; `lib/redmine_agile/issue_timeline.rb` is what `agile.timeline` wraps).
+- Plugin source (read only) for real behaviour: the RedmineUP Agile plugin checkout (ask the human for its path) (`lib/redmine_agile/charts/*.rb` shows how the plugin computes burndown, burnup, velocity, cumulative flow; `lib/redmine_agile/issue_timeline.rb` is what `agile.timeline` wraps).
 
 ## To build
 1. **Protocol**: `screens` in the `commands` answer (`name`, `title`, `command`, `kind: board|series`), validated in `src/ext.rs` like commands; shown in `ext list`/`commands`; shapes of `board` and `series` as in ADR-0016. Docs in `docs/extensions.md`, the example extension gets one screen.
