@@ -165,12 +165,15 @@ pub fn check(profile: Profile, spec: &Spec) -> Result<(), Error> {
 }
 
 /// Extension commands: `read` runs under every profile, `write` needs `operator` (the host cannot tell what an
-/// executable really does, so an unreviewed write is not `developer` material). Any other access is unknown and denied.
+/// executable really does, so an unreviewed write is not `developer` material), except a non-destructive command the
+/// extension declared as the `move` of a Screen or Scope (ADR-0016): moving an Issue is `developer` material, like the
+/// core's own issue writes. Any other access is unknown and denied.
 pub fn check_extension(
     profile: Profile,
     op: &str,
     permission: &str,
     access: &str,
+    declared_move: bool,
 ) -> Result<(), Error> {
     // The permission must be `<ext>.<name>` in the namespace of the command's own extension: a core permission
     // ("issues.read") or another extension's is never honoured here, whatever a manifest declares.
@@ -193,7 +196,10 @@ pub fn check_extension(
     }
     let ok = match access {
         "read" => true,
-        "write" => matches!(profile, Profile::Operator | Profile::Full),
+        "write" => {
+            matches!(profile, Profile::Operator | Profile::Full)
+                || (declared_move && profile == Profile::Developer)
+        }
         _ => {
             let mut e = Error::new(
                 "unknown_capability",
@@ -212,7 +218,7 @@ pub fn check_extension(
     let mut e = Error::new(
         "policy_denied",
         &format!(
-            "profile '{}' does not allow extension command '{op}' (needs {permission}, a write: operator)",
+            "profile '{}' does not allow extension command '{op}' (needs {permission}, a write: operator, or developer for a declared move)",
             profile.name()
         ),
         4,
@@ -405,7 +411,7 @@ mod tests {
 
     #[test]
     fn extension_commands_map_access_to_profiles_and_unknown_access_is_denied() {
-        let go = |p, access| check_extension(p, "acme.x", "acme.perm", access);
+        let go = |p, access| check_extension(p, "acme.x", "acme.perm", access, false);
         for p in [
             Profile::ReadOnly,
             Profile::Developer,
@@ -425,6 +431,13 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_move_is_developer_material_but_never_for_readonly() {
+        let mv = |p| check_extension(p, "acme.x", "acme.perm", "write", true);
+        assert!(mv(Profile::Developer).is_ok());
+        assert_eq!(mv(Profile::ReadOnly).unwrap_err().code, "policy_denied");
+    }
+
+    #[test]
     fn an_extension_permission_outside_its_own_namespace_is_denied_for_every_profile() {
         for p in [
             Profile::ReadOnly,
@@ -433,14 +446,14 @@ mod tests {
             Profile::Full,
         ] {
             for perm in ["issues.read", "other.read", "acme", "acme.a.b", "acme."] {
-                let e = check_extension(p, "acme.x", perm, "read").unwrap_err();
+                let e = check_extension(p, "acme.x", perm, "read", false).unwrap_err();
                 assert_eq!(
                     (e.code.as_str(), e.exit_code()),
                     ("unknown_capability", 4),
                     "{p:?} {perm}"
                 );
             }
-            assert!(check_extension(p, "acme.x", "acme.read", "read").is_ok());
+            assert!(check_extension(p, "acme.x", "acme.read", "read", false).is_ok());
         }
     }
 

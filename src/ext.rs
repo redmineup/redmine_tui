@@ -77,6 +77,37 @@ pub struct RestRule {
     pub body: Vec<String>,
 }
 
+/// A write command of the same extension that carries out a Move: it takes `{id, value}` (ADR-0016).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MoveDecl {
+    pub command: String,
+}
+
+/// A read-only view the TUI draws (ADR-0016): `kind` is `board` or `series`, `command` a read command of the same
+/// extension that is called with the selected Scope value. `move` (boards only) is the write command that moves an Issue
+/// to another column.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Screen {
+    pub name: String,
+    pub title: String,
+    pub command: String,
+    pub kind: String,
+    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
+    pub mv: Option<MoveDecl>,
+}
+
+/// A named set of a Project's Issues the user picks in the Project context: `list_command` (read) answers
+/// `[{value, label, hint?}]`, `filter` is the Server `f[]` filter that selects the Issues of one choice (ADR-0016).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Scope {
+    pub name: String,
+    pub title: String,
+    pub list_command: String,
+    pub filter: String,
+    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
+    pub mv: Option<MoveDecl>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Extension {
     pub name: String,
@@ -88,6 +119,10 @@ pub struct Extension {
     pub commands: Vec<ExtCommand>,
     #[serde(default)]
     pub rest: Vec<RestRule>,
+    #[serde(default)]
+    pub screens: Vec<Screen>,
+    #[serde(default)]
+    pub scopes: Vec<Scope>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -265,6 +300,109 @@ fn validate_all(ext: &str, cmds: &[Value]) -> Result<Vec<ExtCommand>, Error> {
     Ok(out)
 }
 
+/// The command an extension names in a declaration must be its own and have the access the use needs.
+fn own_command<'a>(
+    ext: &str,
+    cmds: &'a [ExtCommand],
+    name: &str,
+    access: &str,
+    what: &str,
+) -> Result<&'a ExtCommand, Error> {
+    match cmds.iter().find(|c| c.name == name) {
+        Some(c) if c.access == access => Ok(c),
+        Some(_) => Err(bad_decl(
+            ext,
+            format!("{what}: '{name}' must be a {access} command"),
+        )),
+        None => Err(bad_decl(
+            ext,
+            format!("{what}: '{name}' is not a command of '{ext}'"),
+        )),
+    }
+}
+
+fn validate_move(
+    ext: &str,
+    cmds: &[ExtCommand],
+    mv: &Option<MoveDecl>,
+    what: &str,
+) -> Result<(), Error> {
+    if let Some(m) = mv {
+        own_command(ext, cmds, &m.command, "write", &format!("{what} move"))?;
+    }
+    Ok(())
+}
+
+fn validate_screens(ext: &str, cmds: &[ExtCommand], v: &Value) -> Result<Vec<Screen>, Error> {
+    let list = match v {
+        Value::Null => return Ok(vec![]),
+        Value::Array(a) => a,
+        _ => return Err(bad_decl(ext, "`screens` must be an array".into())),
+    };
+    let mut out: Vec<Screen> = vec![];
+    for x in list {
+        let mut sc: Screen = serde_json::from_value(x.clone())
+            .map_err(|e| bad_decl(ext, format!("screen declaration: {e}")))?;
+        let what = format!("screen '{}'", sc.name);
+        if !ident(&sc.name) || out.iter().any(|o| o.name == sc.name) {
+            return Err(bad_decl(ext, format!("{what}: needs a unique name")));
+        }
+        if !["board", "series"].contains(&sc.kind.as_str()) {
+            return Err(bad_decl(
+                ext,
+                format!("{what}: kind must be board or series"),
+            ));
+        }
+        if sc.kind == "series" && sc.mv.is_some() {
+            return Err(bad_decl(
+                ext,
+                format!("{what}: only a board can declare a move"),
+            ));
+        }
+        own_command(ext, cmds, &sc.command, "read", &what)?;
+        validate_move(ext, cmds, &sc.mv, &what)?;
+        sc.title = clean(&sc.title);
+        out.push(sc);
+    }
+    Ok(out)
+}
+
+fn validate_scopes(ext: &str, cmds: &[ExtCommand], v: &Value) -> Result<Vec<Scope>, Error> {
+    let list = match v {
+        Value::Null => return Ok(vec![]),
+        Value::Array(a) => a,
+        _ => return Err(bad_decl(ext, "`scopes` must be an array".into())),
+    };
+    let mut out: Vec<Scope> = vec![];
+    for x in list {
+        let mut sc: Scope = serde_json::from_value(x.clone())
+            .map_err(|e| bad_decl(ext, format!("scope declaration: {e}")))?;
+        let what = format!("scope '{}'", sc.name);
+        if !ident(&sc.name) || out.iter().any(|o| o.name == sc.name) {
+            return Err(bad_decl(ext, format!("{what}: needs a unique name")));
+        }
+        if sc.filter.is_empty()
+            || !sc
+                .filter
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            || FORBIDDEN_NAMES.contains(&sc.filter.as_str())
+        {
+            return Err(bad_decl(
+                ext,
+                format!(
+                    "{what}: filter must be a Redmine filter name (lowercase letters, digits, '_')"
+                ),
+            ));
+        }
+        own_command(ext, cmds, &sc.list_command, "read", &what)?;
+        validate_move(ext, cmds, &sc.mv, &what)?;
+        sc.title = clean(&sc.title);
+        out.push(sc);
+    }
+    Ok(out)
+}
+
 fn manifest_path(dir: &Path) -> PathBuf {
     dir.join(MANIFEST)
 }
@@ -316,7 +454,11 @@ fn valid(dir: &Path) -> Result<Vec<Extension>, Error> {
     let mut out = vec![];
     for e in load(dir)?.extensions {
         let decl: Vec<Value> = e.commands.iter().map(|c| json!(c)).collect();
-        if check_name(&e.name).is_ok() && validate_all(&e.name, &decl).is_ok() {
+        if check_name(&e.name).is_ok()
+            && validate_all(&e.name, &decl).is_ok()
+            && validate_screens(&e.name, &e.commands, &json!(e.screens)).is_ok()
+            && validate_scopes(&e.name, &e.commands, &json!(e.scopes)).is_ok()
+        {
             out.push(e);
         }
     }
@@ -629,20 +771,30 @@ fn initialize(s: &mut Session, name: &str) -> Result<String, Error> {
 }
 
 /// initialize + commands, with the declaration checked against the registered name.
-fn handshake(
-    s: &mut Session,
-    name: &str,
-) -> Result<(String, Vec<ExtCommand>, Vec<RestRule>), Error> {
+fn handshake(s: &mut Session, name: &str) -> Result<Declared, Error> {
     let version = initialize(s, name)?;
     let cmds = s.call("commands", json!({}), &mut refuse_broker)?;
     let list = cmds["commands"]
         .as_array()
         .ok_or_else(|| bad_decl(name, "`commands` must answer {\"commands\": [...]}".into()))?;
-    Ok((
+    let commands = validate_all(name, list)?;
+    let screens = validate_screens(name, &commands, &cmds["screens"])?;
+    let scopes = validate_scopes(name, &commands, &cmds["scopes"])?;
+    Ok(Declared {
         version,
-        validate_all(name, list)?,
-        validate_rest(name, &cmds["rest"])?,
-    ))
+        commands,
+        rest: validate_rest(name, &cmds["rest"])?,
+        screens,
+        scopes,
+    })
+}
+
+struct Declared {
+    version: String,
+    commands: Vec<ExtCommand>,
+    rest: Vec<RestRule>,
+    screens: Vec<Screen>,
+    scopes: Vec<Scope>,
 }
 
 /// Records an executable after running it once (`initialize`, `commands`, `shutdown`) to read what it declares.
@@ -689,13 +841,17 @@ pub fn register(
         timeout_ms,
         commands: vec![],
         rest: vec![],
+        screens: vec![],
+        scopes: vec![],
     };
     let mut s = Session::start(&ext, timeout_ms)?;
-    let (version, commands, rest) = handshake(&mut s, name)?;
+    let d = handshake(&mut s, name)?;
     s.shutdown()?;
-    ext.version = version;
-    ext.commands = commands;
-    ext.rest = rest;
+    ext.version = d.version;
+    ext.commands = d.commands;
+    ext.rest = d.rest;
+    ext.screens = d.screens;
+    ext.scopes = d.scopes;
     let mut m = load(dir)?;
     m.extensions.retain(|e| e.name != name);
     m.extensions.push(ext.clone());
@@ -706,7 +862,27 @@ pub fn register(
 fn describe(e: &Extension) -> Value {
     json!({"name": e.name, "path": e.path, "sha256": e.sha256, "version": e.version, "timeout_ms": e.timeout_ms,
         "status": status(e), "commands": e.commands.iter().map(|c| &c.name).collect::<Vec<_>>(),
-        "rest": e.rest.iter().map(|r| format!("{} {}", r.method, r.path)).collect::<Vec<_>>()})
+        "rest": e.rest.iter().map(|r| format!("{} {}", r.method, r.path)).collect::<Vec<_>>(),
+        "screens": e.screens.iter().map(|x| json!({"name": x.name, "title": x.title, "kind": x.kind})).collect::<Vec<_>>(),
+        "scopes": e.scopes.iter().map(|x| json!({"name": x.name, "title": x.title, "filter": x.filter})).collect::<Vec<_>>()})
+}
+
+/// `(extension, declaration)` rows: the Screens and the Scopes.
+pub type Declarations = (Vec<(String, Screen)>, Vec<(String, Scope)>);
+
+/// Screens and Scopes of the registered extensions that are intact (hash matches), as `(extension, declaration)`: what the
+/// TUI offers. Nothing is run.
+pub fn ui_declarations(dir: &Path) -> Declarations {
+    let mut screens = vec![];
+    let mut scopes = vec![];
+    for e in valid(dir).unwrap_or_default() {
+        if status(&e) != "ok" {
+            continue;
+        }
+        screens.extend(e.screens.iter().map(|x| (e.name.clone(), x.clone())));
+        scopes.extend(e.scopes.iter().map(|x| (e.name.clone(), x.clone())));
+    }
+    (screens, scopes)
 }
 
 pub fn list(dir: &Path) -> Result<Vec<Value>, Error> {
@@ -788,7 +964,15 @@ pub fn run(
         x.details = json!({"allowed": exts.iter().flat_map(|e| e.commands.iter().map(|c| &c.name)).collect::<Vec<_>>()});
         return Err(x);
     };
-    policy::check_extension(profile, &c.name, &c.permission, &c.access)?;
+    let declared_move = !c.destructive
+        && (e
+            .screens
+            .iter()
+            .any(|x| x.mv.as_ref().is_some_and(|m| m.command == c.name))
+            || e.scopes
+                .iter()
+                .any(|x| x.mv.as_ref().is_some_and(|m| m.command == c.name)));
+    policy::check_extension(profile, &c.name, &c.permission, &c.access, declared_move)?;
     check_args(c, args)?;
     if dry_run && c.access == "write" {
         return Ok(
@@ -1178,10 +1362,12 @@ pub fn execute(req: &Request, ctx: &Ctx, env_profile: Option<&str>) -> Result<Va
                     )
                 })?,
             };
+            crate::session::forget_client();
             let result = run(&dir, command, &args, profile, ctx.dry_run, &mut |p, g| {
                 host_call(ctx, p, g)
-            })?;
-            Ok(json!({"command": command, "result": result}))
+            });
+            crate::session::forget_client();
+            Ok(json!({"command": command, "result": result?}))
         }
         _ => Err(Error::new("internal", "not an extension request", 1, false)),
     }

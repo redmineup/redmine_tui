@@ -28,16 +28,36 @@ pub fn rest_call(
     query: &[(&str, String)],
     body: Option<Value>,
 ) -> Result<Value, Error> {
-    let cfg = Cfg::load();
-    let cl = client(pick(&cfg, ctx.connection.as_deref())?)?;
-    let body = body.unwrap_or_else(|| json!({}));
-    let r = match method {
-        "GET" => cl.get(path, query),
-        "POST" => cl.post(path, body),
-        "PUT" => cl.put(path, body),
-        _ => cl.delete(path),
-    };
-    r.map_err(|e| map_err(e, method != "GET"))
+    CLIENT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_none_or(|(n, _)| *n != ctx.connection) {
+            let cfg = Cfg::load();
+            *slot = Some((
+                ctx.connection.clone(),
+                client(pick(&cfg, ctx.connection.as_deref())?)?,
+            ));
+        }
+        let cl = &slot.as_ref().expect("just set").1;
+        let body = body.unwrap_or_else(|| json!({}));
+        let r = match method {
+            "GET" => cl.get(path, query),
+            "POST" => cl.post(path, body),
+            "PUT" => cl.put(path, body),
+            _ => cl.delete(path),
+        };
+        r.map_err(|e| map_err(e, method != "GET"))
+    })
+}
+
+thread_local! {
+    /// The client of the extension run in progress on this thread: one run makes dozens of broker reads, and building a
+    /// client each time re-reads the configuration and the credential from the keyring.
+    static CLIENT: std::cell::RefCell<Option<(Option<String>, Client)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Drops the cached client; called when an extension run starts and ends, so a changed credential is never reused.
+pub fn forget_client() {
+    CLIENT.with(|c| *c.borrow_mut() = None);
 }
 
 fn run_out_with(

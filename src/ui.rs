@@ -81,6 +81,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         View::Issues => "Issues",
         View::Detail => "Issue",
         View::Agents => "Agents",
+        View::Screens => "Screens",
     };
     let mut h = vec![Span::styled(" redmine_tui ", bold().fg(Color::Cyan))];
     if app.client.is_some() {
@@ -116,6 +117,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             detail(f, body, app);
         }
         View::Agents => agents(f, body, app),
+        View::Screens => crate::screens_ui::draw(f, body, app),
     }
 
     f.render_widget(Paragraph::new(Span::styled(app.msg.0.clone(), if app.msg.1 { Style::default().fg(Color::Red) } else { Style::default().fg(Color::Green) })), msg);
@@ -173,6 +175,11 @@ fn chips(f: &mut Frame, app: &App, a: Rect) {
     }
     let (sf, desc) = fl.sort.clone().unwrap_or(("updated_on".into(), true));
     add(format!("Sort: {} {}", field_label(&SORT_FIELDS, &sf), if desc { "↓" } else { "↑" }), Chip::Sort, fl.sort.is_some(), fl.sort.is_some());
+    match &fl.scope {
+        Some(sc) => add(format!("{}: {}", sc.decl.title, sc.label), Chip::Scope, true, true),
+        None if !app.ui_scopes.is_empty() => add("Scope: none".into(), Chip::Scope, false, false),
+        None => {}
+    }
     match &fl.group {
         Some(g) => add(format!("Group: {}", field_label(&GROUP_FIELDS, g)), Chip::Group, true, true),
         None => add("Group: none".into(), Chip::Group, false, false),
@@ -188,12 +195,43 @@ fn bar_hints(view: View, herdr: bool) -> Vec<(&'static str, &'static str, KeyCod
         View::Issues => vec![("Tab", "issue", KeyCode::Tab), ("←→", "page", KeyCode::Right), ("/", "search", KeyCode::Char('/')), ("q", "query", KeyCode::Char('q')), ("P", "project", KeyCode::Char('P')), ("f", "status", KeyCode::Char('f')), ("s", "sort", KeyCode::Char('s')), ("G", "group", KeyCode::Char('G')), ("x", "reset", KeyCode::Char('x')), ("Y", "copy", KeyCode::Char('Y')), ("?", "help", KeyCode::Char('?'))],
         View::Detail => vec![("Tab", "list", KeyCode::Tab), ("1-3", "section", KeyCode::Char('1')), ("←→", "prev/next", KeyCode::Right), ("n", "link", KeyCode::Char('n')), ("b", "back", KeyCode::Char('b')), ("c", "note", KeyCode::Char('c')), ("s", "status", KeyCode::Char('s')), ("p", "priority", KeyCode::Char('p')), ("u", "assignee", KeyCode::Char('u')), ("a", "agent", KeyCode::Char('a')), ("Y", "copy", KeyCode::Char('Y')), ("d", "download", KeyCode::Char('d')), ("?", "help", KeyCode::Char('?'))],
         View::Agents => vec![("Enter", "open issue", KeyCode::Enter), ("f", "focus", KeyCode::Char('f')), ("l", "relink", KeyCode::Char('l')), ("p", "primary", KeyCode::Char('p')), ("d", "unlink", KeyCode::Char('d')), ("Esc", "back", KeyCode::Esc)],
+        View::Screens => vec![("Enter", "issue", KeyCode::Enter), ("Tab", "screen", KeyCode::Tab), ("r", "refresh", KeyCode::Char('r')), ("S", "scope", KeyCode::Char('S')), ("Esc", "back", KeyCode::Esc), ("?", "help", KeyCode::Char('?'))],
     };
     if !herdr {
         h.retain(|x| x.0 != "a" || view != View::Detail);
         for x in h.iter_mut().filter(|x| x.0 == "1-3") {
             x.0 = "1-2";
         }
+    }
+    h
+}
+
+/// Hints for the view plus what registered extensions add (ADR-0016): nothing when none declared a Screen or Scope.
+fn bar_hints_for(app: &App) -> Vec<(&'static str, &'static str, KeyCode)> {
+    let mut h = bar_hints(app.view.clone(), app.herdr);
+    match app.view {
+        View::Issues => {
+            let at = h.iter().position(|x| x.0 == "G").map_or(h.len(), |i| i + 1);
+            let mut extra = vec![];
+            if !app.ui_scopes.is_empty() {
+                extra.push(("S", "scope", KeyCode::Char('S')));
+            }
+            if app.screens_ready() {
+                extra.push(("B", "screens", KeyCode::Char('B')));
+            }
+            h.splice(at..at, extra);
+        }
+        View::Screens => {
+            let mut extra = vec![];
+            if app.scr.as_ref().is_some_and(|s| s.decl.mv.is_some()) {
+                extra.push(("m", "move", KeyCode::Char('m')));
+            }
+            if app.scr.as_ref().is_some_and(|s| s.scope.as_ref().is_some_and(|x| x.decl.mv.is_some())) {
+                extra.push(("s", "to scope", KeyCode::Char('s')));
+            }
+            h.splice(1..1, extra);
+        }
+        _ => {}
     }
     h
 }
@@ -208,7 +246,7 @@ fn detail_tabs(herdr: bool, notes: usize) -> Vec<String> {
 
 fn bottom_bar(f: &mut Frame, app: &App, a: Rect) {
     f.render_widget(Block::new().style(Style::default().bg(BAR)), a);
-    let hints = bar_hints(app.view.clone(), app.herdr);
+    let hints = bar_hints_for(app);
     // right side: pagination
     let mut right: Vec<Span> = vec![];
     let mut rw = 0u16;
@@ -648,9 +686,12 @@ fn modal(f: &mut Frame, app: &App) {
     match &app.modal {
         Modal::None => {}
         Modal::Help => {
-            let r = centered(full, 100, 31);
+            let r = centered(full, 100, 36);
             f.render_widget(Clear, r);
-            let t = help_text(app.herdr);
+            let mut t = help_text(app.herdr);
+            if !app.ui_scopes.is_empty() || !app.ui_screens.is_empty() {
+                t = t.replace("\n\nAny key closes.", &format!("\n{SCREENS_HELP}\n\nAny key closes."));
+            }
             f.render_widget(Paragraph::new(t).wrap(Wrap { trim: false }).block(Block::bordered().title(" Help ")), r);
         }
         Modal::Wait(t) => {
@@ -774,6 +815,8 @@ PICKER  j/k move · / filter · Enter choose · Esc cancel\n\
 EDITOR  type · Enter newline · Ctrl-S save · Esc close (draft kept)\n\
 CONTEXT j/k move · Space include/exclude · x redact · m raise budget · Enter send · A associate only · Y copy what is shown · PgUp/PgDn scroll\n\
 AGENTS  f focus pane · l relink · p primary · d unlink · Enter open issue\n\nAny key closes.";
+
+const SCREENS_HELP: &str = "SCREENS  S pick a Scope (narrows the list) · B open a Screen · Tab next Screen · r refresh · Esc back\n        board: h/j/k/l or arrows · Enter opens the issue · m move to a column · s move to another Scope choice · drag a card onto a column\n        every move asks first and is shown from the Server's copy afterwards";
 
 /// Help text; outside Herdr the agent entries are left out.
 fn help_text(herdr: bool) -> String {

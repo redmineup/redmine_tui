@@ -2520,7 +2520,7 @@ pub const CONTRACTS: &[Contract] = &[
         fields: EXT_FIELDS,
         minimal: &["name", "status", "commands"],
         standard: &[
-            "name", "version", "path", "sha256", "status", "commands", "rest",
+            "name", "version", "path", "sha256", "status", "commands", "rest", "screens", "scopes",
         ],
         caveats: &[
             "status is ok, changed (content differs from the registered hash: it will not run) or missing. Nothing is executed.",
@@ -2593,6 +2593,8 @@ const EXT_FIELDS: &[(&str, &str)] = &[
     ("status", "string"),
     ("commands", "array"),
     ("rest", "array"),
+    ("screens", "array"),
+    ("scopes", "array"),
 ];
 
 const STATES: &[(&str, &str)] = &[

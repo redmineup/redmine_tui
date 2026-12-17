@@ -3,6 +3,7 @@ use crate::auth::{self, Tokens};
 use crate::cfg::{self, Cfg, Conn};
 use crate::context::{self, CtxItem, Note};
 use crate::rich::{self, Fmt};
+use crate::screens::{self, Data, MoveReq, ScopeDecl, ScopeSel, ScreenDecl};
 use crate::rm::{s, Client, Err};
 use crate::select::{self, Sel};
 use crate::store::{Assoc, Store};
@@ -26,6 +27,8 @@ pub enum View {
     Issues,
     Detail,
     Agents,
+    /// A Screen an extension declared (ADR-0016).
+    Screens,
 }
 
 #[derive(Clone)]
@@ -37,11 +40,13 @@ pub struct Filters {
     pub mine: bool,
     pub sort: Option<(String, bool)>, // (field, descending)
     pub group: Option<String>,
+    /// A Scope an extension declared and the user picked (ADR-0016); narrows the list through its Server filter.
+    pub scope: Option<ScopeSel>,
 }
 
 impl Default for Filters {
     fn default() -> Self {
-        Filters { project: None, query: None, search: None, status: "open".into(), mine: true, sort: None, group: None }
+        Filters { project: None, query: None, search: None, status: "open".into(), mine: true, sort: None, group: None, scope: None }
     }
 }
 
@@ -120,6 +125,11 @@ pub enum PickKind {
     Relink(i64),
     DeleteConn(String),
     Attachment,
+    Scope,
+    Screen,
+    MoveColumn,
+    MoveScope(i64),
+    ConfirmMove(MoveReq),
 }
 pub struct Pick {
     pub title: String,
@@ -185,6 +195,7 @@ pub enum Chip {
     Mine,
     Sort,
     Group,
+    Scope,
 }
 
 /// Click targets registered while drawing (last registered wins).
@@ -208,6 +219,9 @@ pub enum Hit {
     Page(i32),
     Divider,
     IssueLink(i64),
+    Card(usize, usize),
+    Column(usize),
+    ScreenTab(usize),
 }
 
 #[derive(Clone)]
@@ -219,6 +233,23 @@ pub struct Detail {
     pub scroll: u16,
     pub updated: String,
     pub link_sel: Option<usize>,
+}
+
+/// A Screen being shown: loaded on a background thread (dropping `rx` abandons the answer), selection on a Board.
+pub struct ScreenState {
+    pub decl: ScreenDecl,
+    pub idx: usize,
+    pub project: (i64, String),
+    /// None when no registered extension declares a Scope: the Screen then takes the Project alone.
+    pub scope: Option<ScopeSel>,
+    pub data: Option<Data>,
+    pub err: Option<String>,
+    pub rx: Option<Receiver<Result<Data, String>>>,
+    pub started: Instant,
+    pub col: usize,
+    pub row: usize,
+    pub top: Cell<usize>,
+    pub left: Cell<usize>,
 }
 
 enum OMsg {
@@ -245,6 +276,11 @@ pub struct App {
     pub detail: Option<Detail>,
     pub statuses: Vec<(i64, String)>,
     pub priorities: Vec<(i64, String)>,
+    /// What registered extensions declared (ADR-0016); empty hides every Screen and Scope feature.
+    pub ui_screens: Vec<ScreenDecl>,
+    pub ui_scopes: Vec<ScopeDecl>,
+    pub scr: Option<ScreenState>,
+    card_drag: Option<(usize, usize)>,
     pub msg: (String, bool),
     pub busy: Option<String>,
     pub expanded: Option<bool>,
@@ -295,42 +331,57 @@ fn search_number(t: &str) -> Option<i64> {
     t.trim().trim_start_matches('#').parse().ok()
 }
 
-/// Query for `/issues.json`; `f[]` filters replace the short params, so a text search restates status and "mine" in that form.
-fn issue_params(f: &Filters, sort: String) -> Vec<(&'static str, String)> {
-    let mut q = vec![];
+/// Query for `/issues.json`; `f[]` filters replace the short params, so a text search or a Scope restates status and "mine" in that form.
+fn issue_params(f: &Filters, sort: String) -> Vec<(String, String)> {
+    let mut q: Vec<(String, String)> = vec![];
+    let mut add = |k: &str, v: String| q.push((k.to_string(), v));
     if let Some(n) = f.search.as_deref().and_then(search_number) {
-        q.push(("issue_id", n.to_string()));
-        q.push(("status_id", "*".into()));
+        add("issue_id", n.to_string());
+        add("status_id", "*".into());
     } else if let (Some((id, _, qp)), None) = (&f.query, &f.search) {
-        q.push(("query_id", id.to_string()));
+        add("query_id", id.to_string());
         if let Some(p) = qp.or(f.project.as_ref().map(|p| p.0)) {
-            q.push(("project_id", p.to_string()));
+            add("project_id", p.to_string());
         }
     } else {
-        if let Some(t) = &f.search {
+        if f.search.is_some() || f.scope.is_some() {
             let (op, v) = match f.status.as_str() {
                 "open" => ("o", None),
                 "closed" => ("c", None),
                 "*" => ("*", None),
                 id => ("=", Some(id.to_string())),
             };
-            q.extend([("f[]", "status_id".into()), ("op[status_id]", op.into())]);
-            q.extend(v.map(|v| ("v[status_id][]", v)));
-            if f.mine {
-                q.extend([("f[]", "assigned_to_id".into()), ("op[assigned_to_id]", "=".into()), ("v[assigned_to_id][]", "me".into())]);
+            add("f[]", "status_id".into());
+            add("op[status_id]", op.into());
+            if let Some(v) = v {
+                add("v[status_id][]", v);
             }
-            q.extend([("f[]", "subject".into()), ("op[subject]", "~".into()), ("v[subject][]", t.clone())]);
-        } else {
-            q.push(("status_id", f.status.clone()));
             if f.mine {
-                q.push(("assigned_to_id", "me".into()));
+                add("f[]", "assigned_to_id".into());
+                add("op[assigned_to_id]", "=".into());
+                add("v[assigned_to_id][]", "me".into());
+            }
+            if let Some(t) = &f.search {
+                add("f[]", "subject".into());
+                add("op[subject]", "~".into());
+                add("v[subject][]", t.clone());
+            }
+            if let Some(sc) = &f.scope {
+                add("f[]", sc.decl.filter.clone());
+                add(&format!("op[{}]", sc.decl.filter), "=".into());
+                add(&format!("v[{}][]", sc.decl.filter), sc.value.clone());
+            }
+        } else {
+            add("status_id", f.status.clone());
+            if f.mine {
+                add("assigned_to_id", "me".into());
             }
         }
         if let Some(p) = &f.project {
-            q.push(("project_id", p.0.to_string()));
+            add("project_id", p.0.to_string());
         }
     }
-    q.push(("sort", sort));
+    add("sort", sort);
     q
 }
 
@@ -370,6 +421,10 @@ impl App {
             detail: None,
             statuses: vec![],
             priorities: vec![],
+            ui_screens: screens::declared().0,
+            ui_scopes: screens::declared().1,
+            scr: None,
+            card_drag: None,
             msg: (err.clone(), !err.is_empty()),
             busy: None,
             expanded: None,
@@ -476,6 +531,9 @@ impl App {
             }
             if self.oauth.is_some() {
                 self.poll_oauth();
+                self.dirty = true;
+            }
+            if self.poll_screen() {
                 self.dirty = true;
             }
             if let Some((t, id)) = self.pending
@@ -694,7 +752,8 @@ impl App {
         let (off, lim) = (self.issues.offset, self.page_size());
         self.loaded_ps = lim;
         let c = self.client.as_ref().unwrap();
-        let q = issue_params(&f, self.sort_param());
+        let owned = issue_params(&f, self.sort_param());
+        let q: Vec<(&str, String)> = owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let r = c.list("/issues.json", "issues", &q, off, lim);
         self.busy = None;
         match r {
@@ -792,13 +851,17 @@ impl App {
 
     fn clear_chip(&mut self, c: &Chip) {
         match c {
-            Chip::Project => self.filters.project = None,
+            Chip::Project => {
+                self.filters.project = None;
+                self.filters.scope = None;
+            }
             Chip::Query => self.filters.query = None,
             Chip::Search => self.filters.search = None,
             Chip::Status => self.filters.status = "open".into(),
             Chip::Mine => self.filters.mine = false,
             Chip::Sort => self.filters.sort = None,
             Chip::Group => self.filters.group = None,
+            Chip::Scope => self.filters.scope = None,
         }
         self.refilter();
     }
@@ -815,6 +878,7 @@ impl App {
             }
             Chip::Sort => self.pick_sort(),
             Chip::Group => self.pick_group(),
+            Chip::Scope => self.pick_scope(),
         }
     }
 
@@ -1139,6 +1203,18 @@ impl App {
             }
             _ => {}
         }
+        if let Some((from, _)) = self.card_drag
+            && m.kind == MouseEventKind::Up(MouseButton::Left)
+        {
+            self.card_drag = None;
+            if let Some(Hit::Card(c, _) | Hit::Column(c)) = self.hit_at(m.column, m.row)
+                && c != from
+                && matches!(self.modal, Modal::None)
+            {
+                self.begin_move_column(c);
+            }
+            return;
+        }
         let Some(h) = self.hit_at(m.column, m.row) else { return };
         if matches!(h, Hit::Divider) && m.kind == MouseEventKind::Down(MouseButton::Left) {
             self.dragging = true;
@@ -1238,6 +1314,18 @@ impl App {
                 }
             }
             Hit::AgentRow(i) => self.arow_sel = i,
+            Hit::Card(c, r) => {
+                if let Some(s) = self.scr.as_mut() {
+                    s.col = c;
+                    s.row = r;
+                }
+                self.card_drag = Some((c, r));
+                if dbl {
+                    self.card_open();
+                }
+            }
+            Hit::Column(c) => self.select_column(c),
+            Hit::ScreenTab(i) => self.open_screen(i),
             Hit::IssueLink(id) => self.follow_link(id),
             Hit::PickArea | Hit::TreeArea | Hit::Divider | Hit::None => {}
         }
@@ -1260,6 +1348,7 @@ impl App {
                 }
             }
             (Modal::None, Hit::ListArea | Hit::Row(_) | Hit::Header(_)) => self.issues.sel = mv(self.issues.sel, self.issues.rows.len()),
+            (Modal::None, Hit::Card(..) | Hit::Column(_)) => self.move_row(d.signum()),
             _ => {}
         }
     }
@@ -1297,6 +1386,7 @@ impl App {
             View::Issues => self.key_issues(k),
             View::Detail => self.key_detail(k),
             View::Agents => self.key_agents(k),
+            View::Screens => self.key_screens(k),
         }
         self.follow();
     }
@@ -1481,6 +1571,8 @@ impl App {
             KeyCode::Char('f') => self.pick_status_filter(),
             KeyCode::Char('s') => self.pick_sort(),
             KeyCode::Char('G') => self.pick_group(),
+            KeyCode::Char('S') if !self.ui_scopes.is_empty() => self.pick_scope(),
+            KeyCode::Char('B') if self.screens_ready() => self.pick_screen(),
             KeyCode::Char('x') => {
                 self.filters = Filters { mine: false, ..Filters::default() };
                 self.refilter();
@@ -2046,6 +2138,9 @@ impl App {
         if let Modal::Tree(t) = m {
             match t.current().map(|n| (n.id, n.name.clone())) {
                 Some(p) => {
+                    if self.filters.project.as_ref().map(|x| x.0) != Some(p.0) {
+                        self.filters.scope = None;
+                    }
                     self.filters.project = Some(p);
                     self.refilter();
                 }
@@ -2200,11 +2295,308 @@ impl App {
                     self.ok(format!("Deleted {name}"));
                 }
             }
+            PickKind::Scope => {
+                if val == "-" {
+                    self.filters.scope = None;
+                } else {
+                    let mut it = val.splitn(3, '\x1f');
+                    let idx: usize = it.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
+                    let (value, label) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+                    if let Some(decl) = self.ui_scopes.get(idx).cloned() {
+                        self.filters.scope = Some(ScopeSel { decl, value, label });
+                        self.filters.query = None;
+                    }
+                }
+                if self.view == View::Screens {
+                    self.issues.offset = 0;
+                    self.issues.sel = 0;
+                    self.load_issues();
+                    if self.filters.scope.is_some() {
+                        self.reload_screen();
+                    } else {
+                        self.scr = None;
+                        self.view = View::Issues;
+                    }
+                } else {
+                    self.refilter();
+                }
+            }
+            PickKind::Screen => {
+                if let Ok(i) = val.parse() {
+                    self.open_screen(i);
+                }
+            }
+            PickKind::MoveColumn => {
+                if let Ok(i) = val.parse() {
+                    self.begin_move_column(i);
+                }
+            }
+            PickKind::MoveScope(id) => {
+                let mut it = val.splitn(2, '\x1f');
+                let (value, name) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+                let command = self.scr.as_ref().and_then(|s| s.scope.as_ref().and_then(|x| x.decl.mv.clone()));
+                if let Some(command) = command {
+                    self.confirm_move(MoveReq { command, id, value, what: format!("#{id} → {name}") });
+                }
+            }
+            PickKind::ConfirmMove(req) => {
+                if val == "y" {
+                    self.run_move(req);
+                }
+            }
             PickKind::Attachment => {
                 let (name, url) = val.split_once('\n').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
                 let home = std::env::var("HOME").unwrap_or_default();
                 self.modal = Modal::Form(Form { title: "Download attachment".into(), help: "Choose where to save it. Existing files are never overwritten.".into(), fields: vec![Field { label: "Save to".into(), val: format!("{home}/Downloads/{name}"), secret: false }], sel: 0, kind: FormKind::Download(name, url) });
             }
+        }
+    }
+
+    // ---------- extension screens, scopes and moves (ADR-0016) ----------
+
+    fn pick_scope(&mut self) {
+        if self.ui_scopes.is_empty() || self.client.is_none() {
+            return;
+        }
+        let Some((pid, _)) = self.filters.project.clone() else {
+            return self.fail("Pick a project first (P): a Scope belongs to a project");
+        };
+        self.busy("Loading choices…");
+        let conn = self.cfg.active.clone();
+        let mut items = vec![("(no scope)".to_string(), "-".to_string())];
+        let mut err = None;
+        for (i, d) in self.ui_scopes.iter().enumerate() {
+            match screens::call(&d.list_command, json!({"project": pid.to_string()}), false, &conn) {
+                Ok(v) => {
+                    for c in screens::parse_choices(&v) {
+                        let hint = if c.hint.is_empty() { String::new() } else { format!("  ({})", c.hint) };
+                        items.push((format!("{}: {}{hint}", d.title, c.label), format!("{i}\x1f{}\x1f{}", c.value, c.label)));
+                    }
+                }
+                Err(e) => err = Some(e),
+            }
+        }
+        self.busy = None;
+        if let (1, Some(e)) = (items.len(), err) {
+            return self.fail(format!("Scope choices: {e}"));
+        }
+        self.modal = Modal::Pick(Pick::new("Scope", items, PickKind::Scope));
+    }
+
+    /// Screens are offered once there is a Project and, when extensions declare Scopes, a chosen Scope.
+    pub fn screens_ready(&self) -> bool {
+        !self.ui_screens.is_empty() && self.filters.project.is_some() && (self.ui_scopes.is_empty() || self.filters.scope.is_some())
+    }
+
+    fn pick_screen(&mut self) {
+        if self.ui_screens.is_empty() || self.client.is_none() {
+            return;
+        }
+        if self.filters.project.is_none() {
+            return self.fail("Pick a project first (P)");
+        }
+        if self.filters.scope.is_none() && !self.ui_scopes.is_empty() {
+            return self.fail("Pick a Scope first (S): a Screen shows one of its choices");
+        }
+        if self.ui_screens.len() == 1 {
+            return self.open_screen(0);
+        }
+        let items = self.ui_screens.iter().enumerate().map(|(i, d)| (d.title.clone(), i.to_string())).collect();
+        self.modal = Modal::Pick(Pick::new("Screens", items, PickKind::Screen));
+    }
+
+    fn open_screen(&mut self, idx: usize) {
+        let Some(decl) = self.ui_screens.get(idx).cloned() else { return };
+        let Some(project) = self.filters.project.clone() else { return };
+        let scope = self.filters.scope.clone();
+        self.scr = Some(ScreenState { decl, idx, project, scope, data: None, err: None, rx: None, started: Instant::now(), col: 0, row: 0, top: Cell::new(0), left: Cell::new(0) });
+        self.view = View::Screens;
+        self.reload_screen();
+    }
+
+    fn reload_screen(&mut self) {
+        let conn = self.cfg.active.clone();
+        let scope = self.filters.scope.clone();
+        if let Some(s) = self.scr.as_mut() {
+            if scope.is_some() {
+                s.scope = scope;
+            }
+            s.err = None;
+            s.data = None; // never keep drawing the previous sprint's cards while the new ones load
+            s.started = Instant::now();
+            s.rx = Some(screens::spawn_load(s.decl.clone(), s.project.0, s.scope.as_ref().map(|x| x.value.clone()).unwrap_or_default(), conn));
+        }
+    }
+
+    /// Applies a finished load; true when something changed on screen.
+    fn poll_screen(&mut self) -> bool {
+        let Some(s) = self.scr.as_mut() else { return false };
+        let Some(rx) = &s.rx else { return false };
+        match rx.try_recv() {
+            Ok(r) => {
+                s.rx = None;
+                match r {
+                    Ok(d) => {
+                        s.err = None;
+                        if let Data::Board(b) = &d {
+                            s.col = s.col.min(b.columns.len().saturating_sub(1));
+                            if b.columns.get(s.col).is_none_or(|c| c.items.is_empty())
+                                && let Some(first) = b.columns.iter().position(|c| !c.items.is_empty())
+                            {
+                                s.col = first;
+                            }
+                            s.row = s.row.min(b.columns.get(s.col).map_or(0, |c| c.items.len().saturating_sub(1)));
+                        }
+                        s.data = Some(d);
+                    }
+                    Err(e) => s.err = Some(e),
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true, // keeps the elapsed seconds moving
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                s.rx = None;
+                s.err = Some("the loader stopped without an answer".into());
+                true
+            }
+        }
+    }
+
+    fn board(&self) -> Option<&screens::Board> {
+        match self.scr.as_ref()?.data.as_ref()? {
+            Data::Board(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn card(&self) -> Option<(&screens::Item, usize)> {
+        let s = self.scr.as_ref()?;
+        let b = self.board()?;
+        Some((b.columns.get(s.col)?.items.get(s.row)?, s.col))
+    }
+
+    fn card_open(&mut self) {
+        if let Some(id) = self.card().map(|c| c.0.id) {
+            self.open_issue(id, false);
+        }
+    }
+
+    fn select_column(&mut self, c: usize) {
+        let n = self.board().map_or(0, |b| b.columns.len());
+        let len = self.board().and_then(|b| b.columns.get(c)).map_or(0, |x| x.items.len());
+        if let Some(s) = self.scr.as_mut()
+            && c < n
+        {
+            s.col = c;
+            s.row = s.row.min(len.saturating_sub(1));
+        }
+    }
+
+    fn move_row(&mut self, d: i32) {
+        let len = self.scr.as_ref().and_then(|s| self.board().and_then(|b| b.columns.get(s.col))).map_or(0, |c| c.items.len());
+        if let Some(s) = self.scr.as_mut() {
+            s.row = (s.row as i32 + d).clamp(0, len.saturating_sub(1) as i32) as usize;
+        }
+    }
+
+    fn key_screens(&mut self, k: KeyEvent) {
+        if self.scr.is_none() {
+            self.view = View::Issues;
+            return;
+        }
+        let ncols = self.board().map_or(0, |b| b.columns.len());
+        let cur = self.scr.as_ref().map_or(0, |s| s.col);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.scr = None; // drops the receiver: a load still running is abandoned
+                self.view = View::Issues;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let n = self.ui_screens.len();
+                let cur_i = self.scr.as_ref().map_or(0, |s| s.idx);
+                let next = if k.code == KeyCode::Tab { (cur_i + 1) % n } else { (cur_i + n - 1) % n };
+                self.open_screen(next);
+            }
+            KeyCode::Char('r') => self.reload_screen(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_row(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_row(-1),
+            KeyCode::Left | KeyCode::Char('h') if cur > 0 => self.select_column(cur - 1),
+            KeyCode::Right | KeyCode::Char('l') if cur + 1 < ncols => self.select_column(cur + 1),
+            KeyCode::Enter => self.card_open(),
+            KeyCode::Char('m') => self.pick_move_column(),
+            KeyCode::Char('s') => self.pick_move_scope(),
+            KeyCode::Char('S') => self.pick_scope(),
+            _ => {
+                self.global(k);
+            }
+        }
+    }
+
+    fn pick_move_column(&mut self) {
+        let Some(s) = self.scr.as_ref() else { return };
+        if s.decl.mv.is_none() {
+            return self.fail("This screen declares no move");
+        }
+        let Some((item, from)) = self.card() else {
+            return self.fail("No card selected");
+        };
+        let Some(b) = self.board() else { return };
+        let items = b.columns.iter().enumerate().filter(|(i, _)| *i != from).map(|(i, c)| (c.title.clone(), i.to_string())).collect();
+        let title = format!("Move #{} to column", item.id);
+        self.modal = Modal::Pick(Pick::new(title, items, PickKind::MoveColumn));
+    }
+
+    fn begin_move_column(&mut self, to: usize) {
+        let Some(s) = self.scr.as_ref() else { return };
+        let Some(command) = s.decl.mv.clone() else {
+            return self.fail("This screen declares no move");
+        };
+        let (Some((item, from)), Some(b)) = (self.card(), self.board()) else { return };
+        let (Some(a), Some(z)) = (b.columns.get(from), b.columns.get(to)) else { return };
+        let req = MoveReq { command, id: item.id, value: z.value.clone(), what: format!("#{}: {} → {}", item.id, a.title, z.title) };
+        self.confirm_move(req);
+    }
+
+    fn pick_move_scope(&mut self) {
+        let Some(s) = self.scr.as_ref() else { return };
+        let Some(sc) = s.scope.as_ref().filter(|x| x.decl.mv.is_some()) else {
+            return self.fail("This screen has no scope to move cards between");
+        };
+        let Some((item, _)) = self.card() else {
+            return self.fail("No card selected");
+        };
+        let (id, pid, list, current) = (item.id, s.project.0, sc.decl.list_command.clone(), sc.value.clone());
+        self.busy("Loading choices…");
+        let r = screens::call(&list, json!({"project": pid.to_string()}), false, &self.cfg.active.clone());
+        self.busy = None;
+        match r {
+            Ok(v) => {
+                let items: Vec<(String, String)> = screens::parse_choices(&v).into_iter().filter(|c| c.value != current).map(|c| (c.label.clone(), format!("{}\x1f{}", c.value, c.label))).collect();
+                if items.is_empty() {
+                    return self.fail("No other choice to move to");
+                }
+                self.modal = Modal::Pick(Pick::new(format!("Move #{id} to"), items, PickKind::MoveScope(id)));
+            }
+            Err(e) => self.fail(format!("Scope choices: {e}")),
+        }
+    }
+
+    fn confirm_move(&mut self, req: MoveReq) {
+        let items = vec![("Move".to_string(), "y".to_string()), ("Cancel".to_string(), "n".to_string())];
+        self.modal = Modal::Pick(Pick::new(format!("Move {}", req.what), items, PickKind::ConfirmMove(req)));
+    }
+
+    /// One write, never retried; the board and the list are reloaded so the Server's copy is what is shown.
+    fn run_move(&mut self, req: MoveReq) {
+        self.busy(&format!("Moving {}…", req.what));
+        let r = screens::call(&req.command, json!({"id": req.id, "value": req.value}), true, &self.cfg.active.clone());
+        self.busy = None;
+        self.reload_screen();
+        self.load_issues();
+        match r {
+            Ok(v) if v["verified"] == json!(true) => self.ok(format!("Moved {}", req.what)),
+            Ok(v) => self.fail(format!("Moved {}, but the Server shows something else ({}): see the reloaded board", req.what, v["mismatched"])),
+            Err(e) => self.fail(format!("Move refused: {e}")),
         }
     }
 
@@ -2249,8 +2641,8 @@ mod tests {
         assert_eq!(section_key('4', true), None);
     }
 
-    fn has(q: &[(&str, String)], k: &str, v: &str) -> bool {
-        q.iter().any(|(a, b)| *a == k && b == v)
+    fn has(q: &[(String, String)], k: &str, v: &str) -> bool {
+        q.iter().any(|(a, b)| a == k && b == v)
     }
 
     #[test]
@@ -2258,21 +2650,36 @@ mod tests {
         let q = issue_params(&filters(Some("printer")), "id".into());
         assert!(has(&q, "f[]", "subject") && has(&q, "op[subject]", "~") && has(&q, "v[subject][]", "printer"));
         assert!(has(&q, "op[status_id]", "o") && has(&q, "v[assigned_to_id][]", "me") && has(&q, "sort", "id"));
-        assert!(!q.iter().any(|(k, _)| *k == "status_id"));
+        assert!(!q.iter().any(|(k, _)| k == "status_id"));
     }
 
     #[test]
     fn number_search_overrides_filters_and_without_search_short_params_stay() {
         let q = issue_params(&filters(Some("#12")), "id".into());
-        assert!(has(&q, "issue_id", "12") && has(&q, "status_id", "*") && !q.iter().any(|(k, _)| *k == "f[]"));
+        assert!(has(&q, "issue_id", "12") && has(&q, "status_id", "*") && !q.iter().any(|(k, _)| k == "f[]"));
         let q = issue_params(&filters(None), "id".into());
         assert!(has(&q, "status_id", "open") && has(&q, "assigned_to_id", "me"));
+    }
+
+    #[test]
+    fn a_scope_is_an_f_filter_and_restates_status_and_mine() {
+        let mut f = filters(None);
+        f.project = Some((1, "alpha".into()));
+        f.scope = Some(ScopeSel {
+            decl: ScopeDecl { ext: "e".into(), name: "n".into(), title: "T".into(), list_command: "e.l".into(), filter: "agile_sprints".into(), mv: None },
+            value: "4".into(),
+            label: "Sprint 4".into(),
+        });
+        let q = issue_params(&f, "id".into());
+        assert!(has(&q, "f[]", "agile_sprints") && has(&q, "op[agile_sprints]", "=") && has(&q, "v[agile_sprints][]", "4"));
+        assert!(has(&q, "op[status_id]", "o") && has(&q, "v[assigned_to_id][]", "me") && has(&q, "project_id", "1"));
+        assert!(!q.iter().any(|(k, _)| k == "status_id" || k == "assigned_to_id"));
     }
 
     #[test]
     fn search_drops_the_saved_query_param() {
         let mut f = filters(Some("x"));
         f.query = Some((7, "q".into(), None));
-        assert!(!issue_params(&f, String::new()).iter().any(|(k, _)| *k == "query_id"));
+        assert!(!issue_params(&f, String::new()).iter().any(|(k, _)| k == "query_id"));
     }
 }

@@ -138,6 +138,21 @@ Core reads are available too: `{"method":"host.call","params":{"argv":["issue","
 * **Tell the truth about limits** in `caveats` instead of faking a capability (Helpdesk does not pretend it can set recipients).
 * **Never print to stdout except protocol lines**; stderr is discarded.
 
+## 3b. Screens, Scopes and Moves for the TUI
+
+An extension can offer the TUI something to draw (ADR-0016). In the `commands` answer, next to `commands` and `rest`:
+
+```json
+"screens": [{"name": "board", "title": "Board", "command": "acme.board", "kind": "board", "move": {"command": "acme.move"}},
+            {"name": "trend", "title": "Trend", "command": "acme.trend", "kind": "series"}],
+"scopes":  [{"name": "groups", "title": "Groups", "list_command": "acme.groups", "filter": "acme_groups", "move": {"command": "acme.regroup"}}]
+```
+
+* A **Screen** is read-only. Its `command` (a read command of yours) is called with `{project, scope}`: the Project's id and the selected Scope value (a string). It answers a `board`, `{title, columns: [{title, value, items: [{id, title, badge?, color?, meta?}]}], note?}` (items are Issues; `color` one of green, blue, turquoise, lightgreen, yellow, orange, red, purple, gray; `value` is opaque and given back to `move`), or a `series`, `{title, x: [labels], series: [{name, values: [numbers], style: line|area|bar}], note?}`. List the fields that hold Server text in `untrusted`.
+* A **Scope** is a named set of a Project's Issues. `list_command` (read) answers `{choices: [{value, label, hint?}]}`; `filter` is the Redmine query filter that selects the Issues of one choice (`f[]=<filter>`, operator `=`, value). The TUI narrows the Issue list with it and passes the choice to the Screens.
+* A `move` is a **write** command of yours that takes `{id, value}` (an Issue and a target: a board column's `value` or a Scope choice). It must re-read and report `verified`. It is the only write a Screen can cause; the TUI asks first, never retries, and shows the Server's copy afterwards. Because it is declared, it runs under the `developer` profile; any other write still needs `operator`. Do not declare a destructive command as a move.
+* Every command named must be yours, with the right access; a bad declaration is `invalid_extension_declaration`.
+
 ## 4. Limits and failure
 
 One process per call, a 10 s deadline by default (`--timeout-ms` at registration, at most 120 s), a line over 1 MiB or 4 MiB in total kills the call. Timeouts, crashes, non-JSON and oversize output are exit 14 with stable codes (`extension_timeout`, `extension_crashed`, `extension_bad_response`, `extension_output_too_large`, `extension_error`). If a write command dies, the error says to re-read before retrying.

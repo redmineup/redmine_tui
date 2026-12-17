@@ -373,3 +373,148 @@ fn closing_a_sprint_with_open_issues_is_the_servers_refusal() {
     );
     assert_eq!(o.code, 14, "{}", o.stderr);
 }
+
+#[test]
+fn declares_screens_and_a_scope_with_their_moves() {
+    let s = stand();
+    let o = s.run(&["ext", "list", "--format", "json"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let l = o.json()["data"].clone();
+    let e = &l.as_array().unwrap()[0];
+    let names: Vec<_> = e["screens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["board", "burndown", "burnup", "cumulative_flow", "velocity"]
+    );
+    assert_eq!(e["scopes"][0]["filter"], "agile_sprints");
+}
+
+#[test]
+fn the_sprint_scope_lists_choices_and_marks_labels_untrusted() {
+    let r = stand()
+        .ext("readonly", "agile.sprint_scope", json!({"project": "1"}))
+        .result();
+    assert_eq!(r["choices"][0]["value"], "1");
+    assert_eq!(r["choices"][0]["label"], "Sprint 1");
+    assert!(
+        r["choices"][0]["hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("active")
+    );
+    assert_eq!(r["choices"][1]["value"], "2");
+}
+
+#[test]
+fn the_board_puts_sprint_issues_in_status_columns() {
+    let st = stand();
+    let plain = st
+        .ext(
+            "readonly",
+            "agile.board",
+            json!({"project": "1", "scope": "1"}),
+        )
+        .result();
+    assert!(
+        plain["columns"][2]["items"][0]["color"].is_null(),
+        "colors cost one read per card: off unless asked"
+    );
+    let reads = st
+        .gets()
+        .iter()
+        .filter(|g| g.0.contains("agile_data"))
+        .count();
+    assert_eq!(reads, 0);
+    let r = st
+        .ext(
+            "readonly",
+            "agile.board",
+            json!({"project": "1", "scope": "1", "colors": true}),
+        )
+        .result();
+    let cols = r["columns"].as_array().unwrap();
+    assert_eq!(cols.len(), 4);
+    let closed = cols.iter().find(|c| c["title"] == "Closed").unwrap();
+    let item = &closed["items"][0];
+    assert_eq!(item["id"], 1);
+    assert_eq!(item["badge"], "5");
+    assert_eq!(item["color"], "blue");
+    assert_eq!(closed["value"], "3");
+    assert!(
+        r["untrusted"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("columns.items.title"))
+    );
+}
+
+#[test]
+fn charts_are_computed_from_the_history_and_say_so() {
+    let s = stand();
+    let args = json!({"project": "1", "scope": "1"});
+    let bd = s.ext("readonly", "agile.burndown", args.clone()).result();
+    let x = bd["x"].as_array().unwrap();
+    assert_eq!(x[0], "01-05");
+    let rem = bd["series"][0]["values"].as_array().unwrap();
+    assert_eq!(rem[0], 5);
+    // issue 901 enters the sprint on 01-08 with 3 points: scope grows
+    let up = s.ext("readonly", "agile.burnup", args.clone()).result();
+    let scope = up["series"][1]["values"].as_array().unwrap();
+    assert_eq!((scope[0].clone(), scope[3].clone()), (json!(5), json!(8)));
+    let done = up["series"][0]["values"].as_array().unwrap();
+    assert_eq!(done[7], 5, "issue 1 closes on 01-12: {done:?}");
+    assert!(
+        bd["note"]
+            .as_str()
+            .unwrap()
+            .contains("differ from the plugin")
+    );
+    let cf = s.ext("readonly", "agile.cumulative_flow", args).result();
+    assert_eq!(cf["series"][0]["style"], "area");
+    let v = s
+        .ext("readonly", "agile.velocity", json!({"project": "1"}))
+        .result();
+    assert_eq!(v["series"][1]["name"], "Completed");
+    assert_eq!(v["x"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn moves_are_writes_that_report_verified_and_the_server_refusal() {
+    let s = stand();
+    assert_eq!(
+        s.ext(
+            "readonly",
+            "agile.move_status",
+            json!({"id": 1, "value": "2"})
+        )
+        .code,
+        4
+    );
+    let m = s
+        .ext(
+            "developer",
+            "agile.move_status",
+            json!({"id": 1, "value": "2"}),
+        )
+        .result();
+    assert_eq!(m["verified"], true, "{m}");
+    let m = s
+        .ext(
+            "developer",
+            "agile.move_sprint",
+            json!({"id": 3, "value": "1"}),
+        )
+        .result();
+    assert_eq!(m["verified"], true, "{m}");
+    let o = s.ext(
+        "developer",
+        "agile.move_sprint",
+        json!({"id": 3, "value": "2"}),
+    );
+    assert_eq!(o.code, 14, "{}", o.stderr);
+}
