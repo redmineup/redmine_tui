@@ -328,3 +328,19 @@ _Avoid_: report, status update
 **Checklist item**, **Tag**:
 Extension data on an Issue: items whose done state can be toggled, and labels that can be attached or removed. Both exist as **Extension executables** (CLI only); a Tag is not in the issue JSON, so a Tag write is checked through the `issue_tags` filter.
 _Avoid_: subtask, label
+
+**Sprint**:
+A time-boxed set of Issues of a Project, defined by the Agile extension (name, start and end date, status open, active or closed, sharing with other Projects). An Issue is in at most one Sprint.
+_Avoid_: iteration, milestone (a Version is a different thing)
+
+**Card**:
+An Issue as drawn on an Agile board; it carries **Story points**, a **Sprint** and a **Board color**. The word is only for the board: elsewhere it is an Issue.
+_Avoid_: ticket, task
+
+**Story points**:
+A whole number (0 or more) estimating the size of a Card, kept by the Agile extension, not in the issue JSON.
+_Avoid_: estimate, points (estimated hours are a different field)
+
+**Board color**:
+The color of a Card on an Agile board, one of a fixed set, or none.
+_Avoid_: label, tag (a **Tag** is a different thing)

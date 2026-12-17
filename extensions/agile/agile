@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Agile extension (namespace `agile`) for the RedmineUP Agile plugin; protocol 1, see docs/adr/0013-extension-protocol.md.
+All Server access goes through the host (`host.call`): no credentials, no network here. Every write is re-read and reports `verified`.
+
+What the plugin offers over REST and what this extension covers:
+  * sprints: /projects/:id/agile_sprints[/:id].json            -> agile.sprints, sprint, sprint_create, sprint_update, sprint_delete
+  * the Agile data of an Issue (story points, sprint, color)   -> agile.card (read from /issues/:id/agile_data.json),
+    written through the issue params agile_data_attributes / agile_color_attributes -> agile.card_set
+  * the history of issues (the plugin's MCP tool get_issues_timeline) -> agile.timeline (/agile/issues_timeline.json)
+The plugin has no JSON for its charts and boards: this extension does not invent any."""
+import json
+import re
+import sys
+
+NAME = "agile"
+VERSION = "0.1"
+COLORS = ["green", "blue", "turquoise", "lightgreen", "yellow", "orange", "red", "purple", "gray"]
+STATUSES = {"open": 0, "active": 1, "closed": 2}
+SHARINGS = {"none": 0, "descendants": 1, "hierarchy": 2, "tree": 3, "system": 4}
+TIMELINE_INCLUDE = ["initial", "events", "final", "refs", "span", "in_status", "by_assignee", "in_status_by_assignee",
+                    "transitions", "sprint_enters"]
+SPRINT_BODY = ["agile_sprint.name", "agile_sprint.description", "agile_sprint.wiki_page_title", "agile_sprint.status",
+               "agile_sprint.sharing", "agile_sprint.start_date", "agile_sprint.end_date"]
+
+PROJECT = {"name": "project", "type": "string", "required": True, "description": "project id, identifier or exact name"}
+SPRINT_ID = {"name": "sprint_id", "type": "integer", "required": True, "description": "sprint id (agile.sprints lists them)"}
+ISSUE_ID = {"name": "issue_id", "type": "integer", "required": True, "description": "issue id"}
+PAGING = [{"name": "limit", "type": "integer", "required": False, "description": "page size"},
+          {"name": "offset", "type": "integer", "required": False, "description": "rows to skip"}]
+SPRINT_FIELDS = [
+    {"name": "name", "type": "string", "required": False, "description": "sprint name, unique in the project"},
+    {"name": "description", "type": "string", "required": False, "description": "one line"},
+    {"name": "wiki_page_title", "type": "string", "required": False, "description": "title of a wiki page of the project"},
+    {"name": "status", "type": "string", "required": False, "description": "open, active or closed"},
+    {"name": "sharing", "type": "string", "required": False, "description": "none, descendants, hierarchy, tree or system"},
+    {"name": "start_date", "type": "string", "required": False, "description": "YYYY-MM-DD"},
+    {"name": "end_date", "type": "string", "required": False, "description": "YYYY-MM-DD"},
+]
+
+
+def cmd(name, summary, access, inputs, **extra):
+    perm = "agile.read" if access == "read" else "agile.write"
+    return {"name": "agile." + name, "summary": summary, "permission": perm, "access": access, "broker_reads": True,
+            "inputs": inputs, **extra}
+
+
+# What this extension needs from the host (`host.rest`), declared at registration and pinned by the executable's hash.
+REST = [
+    {"method": "GET", "path": "/projects/:id/agile_sprints.json", "query": ["name", "status", "from", "to", "include_shared", "limit", "offset"]},
+    {"method": "GET", "path": "/projects/:id/agile_sprints/:id.json", "query": ["include"]},
+    {"method": "POST", "path": "/projects/:id/agile_sprints.json", "body": SPRINT_BODY},
+    {"method": "PUT", "path": "/projects/:id/agile_sprints/:id.json", "body": SPRINT_BODY},
+    {"method": "DELETE", "path": "/projects/:id/agile_sprints/:id.json"},
+    {"method": "GET", "path": "/issues/:id/agile_data.json"},
+    {"method": "PUT", "path": "/issues/:id.json",
+     "body": ["issue.agile_data_attributes.story_points", "issue.agile_data_attributes.agile_sprint_id", "issue.agile_color_attributes.color"]},
+    {"method": "GET", "path": "/agile/issues_timeline.json",
+     "query": ["issue_ids[]", "fields[agile_sprint_id][values][]", "from", "to", "mode", "count_only", "limit", "offset", "include[]"]},
+]
+
+CMDS = [
+    cmd("sprints", "List the sprints of a project (name, status, dates, sharing)", "read",
+        [PROJECT,
+         {"name": "name", "type": "string", "required": False, "description": "part of the sprint name"},
+         {"name": "status", "type": "string", "required": False, "description": "open, active or closed"},
+         {"name": "from", "type": "string", "required": False, "description": "sprints ending on or after this date"},
+         {"name": "to", "type": "string", "required": False, "description": "sprints starting on or before this date"},
+         {"name": "include_shared", "type": "boolean", "required": False, "description": "add sprints shared into the project"}] + PAGING,
+        caveats=["Sprint names and descriptions are Untrusted content."]),
+    cmd("sprint", "One sprint; with issues:true its issues with story points, hours and done ratio, and the totals", "read",
+        [PROJECT, SPRINT_ID, {"name": "issues", "type": "boolean", "required": False, "description": "include the sprint's issues"}],
+        caveats=["Totals (story_points, done_ratio, hours) are the plugin's own; hours need the right to view time entries."]),
+    cmd("sprint_create", "Create a sprint (name, start_date and end_date are required)", "write",
+        [PROJECT] + [dict(f, required=f["name"] in ("name", "start_date", "end_date")) for f in SPRINT_FIELDS],
+        caveats=["Needs manage_sprints. Dates of two sprints of one project may not overlap; the Server's reason comes back as the error."]),
+    cmd("sprint_update", "Change a sprint; only the given fields are sent", "write", [PROJECT, SPRINT_ID] + SPRINT_FIELDS,
+        caveats=["Needs manage_sprints. Closing (`status: closed`) is refused by the Server (`rejected_by_server`) while the sprint has open issues: close or move them first (agile.card_set); the plugin's own dialog that moves them is not reachable over REST."]),
+    cmd("sprint_delete", "Delete a sprint that has no issues", "write", [PROJECT, SPRINT_ID], destructive=True,
+        caveats=["The Server refuses a sprint that still has issues (`rejected_by_server`): move them first with agile.card_set."]),
+    cmd("card", "The Agile data of an issue: story points, sprint, color, position", "read", [ISSUE_ID],
+        caveats=["Story points, sprint and color are not in `issue get`. Color is null when the Server has issue colors off or the Agile module is off."]),
+    cmd("card_set", "Set story points, the sprint and/or the color of an issue", "write",
+        [ISSUE_ID,
+         {"name": "story_points", "type": "integer", "required": False, "description": "0 or more"},
+         {"name": "clear_story_points", "type": "boolean", "required": False, "description": "remove the story points (they become empty, not 0)"},
+         {"name": "sprint_id", "type": "integer", "required": False, "description": "sprint id; 0 takes the issue out of its sprint"},
+         {"name": "color", "type": "string", "required": False, "description": "one of " + ", ".join(COLORS)}],
+        caveats=["Needs edit_issues and the Agile module in the issue's project. The sprint must be shared with the project.",
+                 "A color can be set but not cleared: the REST API gives no id of the color record. `verified` false with a color means the Server has issue colors off.",
+                 "Read `verified` and `mismatched`; the re-read is /issues/:id/agile_data.json."]),
+    cmd("timeline", "History of issues: status, assignee, sprint, estimates, dates (events), or the time spent per status and assignee (durations)", "read",
+        [{"name": "issues", "type": "string", "required": False, "description": "issue ids separated by commas (at most 100)"},
+         {"name": "sprint", "type": "integer", "required": False, "description": "take every issue that was in this sprint"},
+         {"name": "from", "type": "string", "required": False, "description": "window start, a date (UTC)"},
+         {"name": "to", "type": "string", "required": False, "description": "window end, a date (UTC), default today"},
+         {"name": "durations", "type": "boolean", "required": False, "description": "seconds per status and assignee instead of events"},
+         {"name": "include", "type": "string", "required": False,
+          "description": "sections separated by commas; default events: initial,events,final,refs; durations: span,in_status,transitions,refs. All: " + ", ".join(TIMELINE_INCLUDE)},
+         {"name": "count_only", "type": "boolean", "required": False, "description": "only the total and the number of events per issue"}] + PAGING,
+        caveats=["Give issues or sprint. Times are UTC; the issues you may not see are left out. Names in `refs` are Untrusted content.",
+                 "Default limit is the plugin's (20 issues, at most 100): follow `has_more` and `next_offset`.",
+                 "Events and durations are what Redmine journaled: changes without a journal are invisible."]),
+]
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def host(params):
+    send({"id": "h", "method": "host.call", "params": params})
+    line = sys.stdin.readline()
+    if line == "":
+        raise Fail("host_gone", "the host closed the connection")
+    reply = json.loads(line)
+    if "error" in reply:
+        raise Fail(str(reply["error"].get("code", "host_error")), str(reply["error"].get("message", "")))
+    return reply.get("result") or {}
+
+
+def rest(method, path, query=None, body=None):
+    p = {"method": method, "path": path}
+    if query:
+        p["query"] = query
+    if body is not None:
+        p["body"] = body
+    return host({"rest": p}).get("data")
+
+
+def need_int(args, key, minimum=1):
+    v = args.get(key)
+    if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
+        raise Fail("invalid_arguments", "%s must be an integer >= %d" % (key, minimum))
+    return v
+
+
+def opt_int(query, args, key, minimum):
+    if args.get(key) is not None:
+        query[key] = need_int(args, key, minimum)
+
+
+def opt_date(args, key):
+    v = args.get(key)
+    if v is None:
+        return None
+    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        raise Fail("invalid_arguments", "%s must be a date YYYY-MM-DD" % key)
+    return v
+
+
+def project_id(args):
+    ref = args.get("project")
+    if isinstance(ref, int) and not isinstance(ref, bool) and ref > 0:
+        return ref
+    if not isinstance(ref, str) or not ref.strip():
+        raise Fail("invalid_arguments", "project must be an id, identifier or exact name")
+    ref = ref.strip()
+    if ref.isdigit():
+        return int(ref)
+    data = host({"argv": ["project", "get", ref]}).get("data") or {}
+    if not isinstance(data.get("id"), int):
+        raise Fail("not_found", "project '%s' not found" % ref)
+    return data["id"]
+
+
+def sprint_path(args, with_id=True):
+    base = "/projects/%d/agile_sprints" % project_id(args)
+    return base + ("/%d.json" % need_int(args, "sprint_id") if with_id else ".json")
+
+
+def sprint_attrs(args, creating):
+    attrs = {}
+    for key in ("name", "description", "wiki_page_title"):
+        v = args.get(key)
+        if v is not None:
+            if not isinstance(v, str) or (key == "name" and not v.strip()):
+                raise Fail("invalid_arguments", "%s must be a non-empty string" % key if key == "name" else "%s must be a string" % key)
+            attrs[key] = v.strip() if key == "name" else v
+    for key, table in (("status", STATUSES), ("sharing", SHARINGS)):
+        v = args.get(key)
+        if v is not None:
+            if v not in table:
+                raise Fail("invalid_arguments", "%s must be one of %s" % (key, ", ".join(table)))
+            attrs[key] = table[v]
+    for key in ("start_date", "end_date"):
+        v = opt_date(args, key)
+        if v is not None:
+            attrs[key] = v
+    if creating:
+        missing = [k for k in ("name", "start_date", "end_date") if k not in attrs]
+        if missing:
+            raise Fail("invalid_arguments", "give " + ", ".join(missing))
+    elif not attrs:
+        raise Fail("invalid_arguments", "give at least one field to change")
+    return attrs
+
+
+def readable(attrs):
+    """The sprint attributes as the Server shows them back (names, not the numbers sent)."""
+    names = {"status": {v: k for k, v in STATUSES.items()}, "sharing": {v: k for k, v in SHARINGS.items()}}
+    return {k: names[k][v] if k in names else v for k, v in attrs.items()}
+
+
+def sprint_row(s):
+    return {k: s.get(k) for k in ("id", "project_id", "name", "description", "wiki_page_title", "start_date", "end_date", "status", "sharing")}
+
+
+def show_sprint(args):
+    return rest("GET", sprint_path(args))["agile_sprint"]
+
+
+def compare(now, want):
+    """Keys whose Server value differs; an empty text and null are the same (Rails answers null for a cleared text)."""
+    return [k for k, v in want.items() if (now.get(k) or "") != (v or "")]
+
+
+def sprints(args):
+    query = {}
+    for key in ("name", "status", "from", "to"):
+        if args.get(key) is not None:
+            query[key] = opt_date(args, key) if key in ("from", "to") else str(args[key])
+    if args.get("status") is not None and args["status"] not in STATUSES:
+        raise Fail("invalid_arguments", "status must be one of open, active, closed")
+    if args.get("include_shared"):
+        query["include_shared"] = 1
+    opt_int(query, args, "limit", 1)
+    opt_int(query, args, "offset", 0)
+    d = rest("GET", sprint_path(args, False), query)
+    return {"sprints": [sprint_row(s) for s in d.get("sprints", [])], "total_count": d.get("total_count"),
+            "offset": d.get("offset"), "limit": d.get("limit"), "untrusted": ["sprints.name", "sprints.description", "sprints.wiki_page_title"]}
+
+
+def sprint(args):
+    query = {"include": "issues"} if args.get("issues") else None
+    s = rest("GET", sprint_path(args), query)["agile_sprint"]
+    return {"sprint": s, "untrusted": ["sprint.name", "sprint.description", "sprint.wiki_page_title", "sprint.issues.subject"]}
+
+
+def sprint_create(args):
+    attrs = sprint_attrs(args, True)
+    made = rest("POST", sprint_path(args, False), body={"agile_sprint": attrs})["agile_sprint"]
+    now = show_sprint({**args, "sprint_id": made["id"]})
+    bad = compare(now, readable(attrs))
+    return {"sprint": sprint_row(now), "verified": not bad, **({"mismatched": bad} if bad else {}),
+            "untrusted": ["sprint.name", "sprint.description"]}
+
+
+def sprint_update(args):
+    attrs = sprint_attrs(args, False)
+    show_sprint(args)
+    rest("PUT", sprint_path(args), body={"agile_sprint": attrs})  # answers 204: re-read, the Server's copy is the truth
+    now = show_sprint(args)
+    bad = compare(now, readable(attrs))
+    return {"sprint": sprint_row(now), "verified": not bad, **({"mismatched": bad} if bad else {}),
+            "untrusted": ["sprint.name", "sprint.description"]}
+
+
+def sprint_delete(args):
+    sprint_id = need_int(args, "sprint_id")
+    show_sprint(args)
+    rest("DELETE", sprint_path(args))
+    try:
+        show_sprint(args)
+        gone = False
+    except Fail as e:
+        if e.code != "not_found":
+            raise
+        gone = True
+    return {"id": sprint_id, "deleted": gone, "verified": gone}
+
+
+def agile_data(issue_id):
+    return rest("GET", "/issues/%d/agile_data.json" % issue_id)["agile_data"]
+
+
+def card_view(d):
+    return {"issue_id": d.get("issue_id"), "story_points": d.get("story_points"), "sprint_id": d.get("agile_sprint_id"),
+            "color": d.get("color"), "position": d.get("position")}
+
+
+def card(args):
+    return {"card": card_view(agile_data(need_int(args, "issue_id")))}
+
+
+def card_set(args):
+    issue_id = need_int(args, "issue_id")
+    data, sent, want = {}, {}, {}
+    if args.get("clear_story_points"):
+        if "story_points" in args:
+            raise Fail("invalid_arguments", "give story_points or clear_story_points, not both")
+        data["story_points"], want["story_points"] = "", None
+    elif "story_points" in args:
+        data["story_points"], want["story_points"] = need_int(args, "story_points", 0), args["story_points"]
+    if "sprint_id" in args:
+        if args["sprint_id"] == 0:
+            data["agile_sprint_id"], want["agile_sprint_id"] = "", None
+        else:
+            data["agile_sprint_id"], want["agile_sprint_id"] = need_int(args, "sprint_id"), args["sprint_id"]
+    color = args.get("color")
+    if "color" in args:
+        if color in (None, "", "none"):
+            raise Fail("unsupported", "a color cannot be cleared over the REST API; pick one of: " + ", ".join(COLORS))
+        if color not in COLORS:
+            raise Fail("invalid_arguments", "color must be one of " + ", ".join(COLORS))
+        want["color"] = color
+    if not want:
+        raise Fail("invalid_arguments", "give story_points (or clear_story_points), sprint_id and/or color")
+    if data:
+        sent["agile_data_attributes"] = data
+    if "color" in want:
+        sent["agile_color_attributes"] = {"color": color}
+    agile_data(issue_id)  # a missing issue or module is the Server's refusal before anything is written
+    rest("PUT", "/issues/%d.json" % issue_id, body={"issue": sent})  # answers 204
+    now = agile_data(issue_id)
+    have = {"story_points": now.get("story_points"), "agile_sprint_id": now.get("agile_sprint_id"), "color": now.get("color")}
+    bad = [k for k, v in want.items() if have.get(k) != v]
+    return {"card": card_view(now), "sent": sent, "verified": not bad, **({"mismatched": bad} if bad else {})}
+
+
+def csv_ints(v, key):
+    if isinstance(v, int) and not isinstance(v, bool):
+        return [v]
+    if not isinstance(v, str):
+        raise Fail("invalid_arguments", "%s must be ids separated by commas" % key)
+    out = []
+    for t in (x.strip() for x in v.split(",")):
+        if not t.isdigit() or int(t) < 1:
+            raise Fail("invalid_arguments", "%s: '%s' is not an issue id" % (key, t))
+        out.append(int(t))
+    return out
+
+
+def timeline(args):
+    query = {}
+    if args.get("issues") is not None:
+        ids = csv_ints(args["issues"], "issues")
+        if not 1 <= len(ids) <= 100:
+            raise Fail("invalid_arguments", "issues: 1 to 100 ids")
+        query["issue_ids[]"] = ids
+    if args.get("sprint") is not None:
+        query["fields[agile_sprint_id][values][]"] = [need_int(args, "sprint")]
+    if "issue_ids[]" not in query and "fields[agile_sprint_id][values][]" not in query:
+        raise Fail("invalid_arguments", "give issues or sprint")
+    for key in ("from", "to"):
+        if opt_date(args, key):
+            query[key] = args[key]
+    durations = bool(args.get("durations"))
+    query["mode"] = "durations" if durations else "events"
+    if args.get("count_only"):
+        query["count_only"] = "true"
+    inc = args.get("include")
+    if args.get("count_only"):
+        if inc:
+            raise Fail("invalid_arguments", "include does not apply to count_only")
+        inc = ""
+    elif inc is None:
+        inc = "span,in_status,transitions,refs" if durations else "initial,events,final,refs"
+    sections = [x.strip() for x in str(inc).split(",") if x.strip()]
+    bad = [x for x in sections if x not in TIMELINE_INCLUDE]
+    if bad:
+        raise Fail("invalid_arguments", "include: unknown %s; allowed: %s" % (", ".join(bad), ", ".join(TIMELINE_INCLUDE)))
+    if sections:
+        query["include[]"] = sections
+    opt_int(query, args, "limit", 1)
+    opt_int(query, args, "offset", 0)
+    d = rest("GET", "/agile/issues_timeline.json", query)
+    t = d.get("issues_timeline", d)
+    return {"timeline": t, "untrusted": ["timeline.refs.statuses.name", "timeline.refs.users.name", "timeline.refs.sprints.name",
+                                          "timeline.refs.versions.name", "timeline.refs.trackers.name", "timeline.refs.priorities.name",
+                                          "timeline.refs.categories.name"]}
+
+
+DISPATCH = {"agile.sprints": sprints, "agile.sprint": sprint, "agile.sprint_create": sprint_create, "agile.sprint_update": sprint_update,
+            "agile.sprint_delete": sprint_delete, "agile.card": card, "agile.card_set": card_set, "agile.timeline": timeline}
+
+
+def execute(command, args):
+    if command not in DISPATCH:
+        raise Fail("unknown_command", "no such command: %s" % command)
+    return DISPATCH[command](args)
+
+
+def main():
+    for line in sys.stdin:
+        msg = json.loads(line)
+        m = msg["method"]
+        if m == "initialize":
+            send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": VERSION}})
+        elif m == "commands":
+            send({"id": msg["id"], "result": {"commands": CMDS, "rest": REST}})
+        elif m == "execute":
+            p = msg["params"]
+            try:
+                send({"id": msg["id"], "result": execute(p["command"], p.get("args") or {})})
+            except Fail as e:
+                send({"id": msg["id"], "error": {"code": e.code, "message": str(e)}})
+        elif m == "shutdown":
+            send({"id": msg["id"], "result": {}})
+            break
+
+
+if __name__ == "__main__":
+    main()

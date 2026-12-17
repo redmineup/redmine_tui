@@ -676,7 +676,7 @@ struct IssueListArgs {
     #[arg(long, allow_hyphen_values = true)]
     due: Option<String>,
     /// Custom field filter ID=VALUE (repeatable)
-    #[arg(long)]
+    #[arg(long, alias = "custom-field")]
     cf: Vec<String>,
     /// column[:desc], comma separated
     #[arg(long)]
@@ -843,7 +843,7 @@ struct IssueFields {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     private: Option<bool>,
     /// Custom field ID=VALUE (repeatable)
-    #[arg(long)]
+    #[arg(long, alias = "custom-field")]
     cf: Vec<String>,
 }
 
@@ -954,6 +954,50 @@ pub enum Route {
     Usage(clap::Error),
 }
 
+/// Global flags whose value an agent may glue to the flag in one word (`"--profile developer"`, a shell variable that zsh does not split).
+const SPLIT_FLAGS: &[&str] = &[
+    "--profile",
+    "--connection",
+    "--format",
+    "--view",
+    "--limit",
+    "--offset",
+];
+
+/// Forgives two slips agents make often: `issue note ID` for `issue note add ID`, and a flag with its value in one argument.
+fn normalize_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len() + 1);
+    for (i, a) in args.iter().enumerate() {
+        // The word before may be a text flag (`--text "--profile x"`): then this is its value, not a flag.
+        let after_text_flag = i > 0
+            && args[i - 1].starts_with("--")
+            && !args[i - 1].contains('=')
+            && !SPLIT_FLAGS.contains(&args[i - 1].as_str());
+        match a.split_once(' ') {
+            Some((flag, value))
+                if i > 0
+                    && !after_text_flag
+                    && SPLIT_FLAGS.contains(&flag)
+                    && !value.trim().is_empty()
+                    && !value.trim().contains(' ') =>
+            {
+                out.push(flag.to_string());
+                out.push(value.trim().to_string());
+            }
+            _ => out.push(a.clone()),
+        }
+    }
+    if let Some(i) = out.windows(3).position(|w| {
+        w[0] == "issue"
+            && w[1] == "note"
+            && !w[2].is_empty()
+            && w[2].bytes().all(|b| b.is_ascii_digit())
+    }) {
+        out.insert(i + 2, "add".to_string());
+    }
+    out
+}
+
 pub fn route(args: &[String]) -> Route {
     match args.get(1).map(String::as_str) {
         None => return Route::Tui,
@@ -965,6 +1009,7 @@ pub fn route(args: &[String]) -> Route {
         }
         _ => {}
     }
+    let args = &normalize_args(args);
     match Global::try_parse_from(args) {
         Ok(g) => {
             let page = Paging {
@@ -1582,6 +1627,65 @@ pub fn run(g: &Global, req: &Request) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn a_normalized(v: &[&str]) -> Vec<String> {
+        normalize_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn note_without_add_and_glued_flags_are_forgiven() {
+        assert_eq!(
+            a_normalized(&["redmine_tui", "issue", "note", "5", "--file", "n.md"]),
+            ["redmine_tui", "issue", "note", "add", "5", "--file", "n.md"]
+        );
+        assert_eq!(
+            a_normalized(&[
+                "redmine_tui",
+                "--dry-run",
+                "--profile developer",
+                "issue",
+                "get",
+                "5"
+            ]),
+            [
+                "redmine_tui",
+                "--dry-run",
+                "--profile developer",
+                "issue",
+                "get",
+                "5"
+            ],
+            "after a flag that may take text the word is left alone"
+        );
+        assert_eq!(
+            a_normalized(&["redmine_tui", "issue", "note", "list", "5"]),
+            ["redmine_tui", "issue", "note", "list", "5"]
+        );
+        assert_eq!(
+            a_normalized(&["redmine_tui", "--profile developer", "issue", "get", "5"]),
+            ["redmine_tui", "--profile", "developer", "issue", "get", "5"]
+        );
+        assert_eq!(
+            a_normalized(&[
+                "redmine_tui",
+                "issue",
+                "note",
+                "add",
+                "5",
+                "--text",
+                "--profile x"
+            ]),
+            [
+                "redmine_tui",
+                "issue",
+                "note",
+                "add",
+                "5",
+                "--text",
+                "--profile x"
+            ]
+        );
+    }
+
     fn a(v: &[&str]) -> Vec<String> {
         std::iter::once("redmine_tui")
             .chain(v.iter().copied())

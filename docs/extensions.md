@@ -2,12 +2,13 @@
 
 The core of `redmine_tui` covers what stock Redmine has: issues, projects, time entries, wiki, versions. Plugins (RedmineUP Tags, Checklists, Helpdesk, ...) add their own REST endpoints. Instead of compiling each of them in, you add commands with an **extension**: a small program, in any language, that you register once. Its commands then show up in `commands`, `schema` and `--help` next to the built-in ones, with the same permission profiles, output formats and error codes.
 
-Three extensions ship in this repository and are good to read as examples:
+Four extensions ship in this repository and are good to read as examples:
 
 | Extension | Plugin | Lines | What to learn from it |
 |---|---|---|---|
 | [`checklists`](../extensions/checklists/README.md) | Checklists | ~170 | the smallest real one: plain CRUD, every write re-read and reported as `verified` |
 | [`tags`](../extensions/tags/README.md) | Tags | ~260 | a plugin whose data is not in the JSON API: writes through issue params, check through a filter, `caveats` |
+| [`agile`](../extensions/agile/README.md) | Agile | ~330 | a plugin whose data lives in issue params (`agile_data_attributes`), a brokered project lookup, a read-only history tool wrapped with defaults |
 | [`helpdesk`](../extensions/helpdesk/README.md) | Helpdesk | ~250 | a safety rule in the declaration: the one write path cannot set recipients; preview-then-send with a `review` token |
 
 and [`example`](../extensions/example/README.md) is a hello-world with no Redmine access at all.

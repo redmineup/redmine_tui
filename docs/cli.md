@@ -67,6 +67,19 @@ redmine_tui --dry-run issue update 45997 --subject "New"   # preview only, not a
 redmine_tui --profile operator issue delete 45997
 ```
 
+### Custom fields
+
+A custom field is addressed by its numeric id, never by name.
+
+* **Find the id.** `issue get ID --section custom_fields` lists `{id, name, value}` of the fields that have a value on that issue (empty ones are left out to save tokens, so the id of a field that is still empty is not there: take it from another issue that has it, or ask an administrator, who can run `field list`; for a non-administrator this is the only read: `field list` reads `/custom_fields.json`, which only administrators may). Only fields that the issue's tracker and project use, and that your role may see, are there.
+* **Set.** `--cf ID=VALUE` on `issue create` and `issue update`, repeatable (`--custom-field` is an alias): `issue update 45997 --cf 98=https://example.com/pr/1 --cf 12=High`. Nothing else is touched.
+* **Several values** (a multi-value list or key/value field): repeat the same id, `--cf 7=a --cf 7=b`. Values are compared as sets when `verified` is decided.
+* **Clear.** An empty value: `--cf 98=`.
+* **Value forms.** Text as is; dates `YYYY-MM-DD`; booleans `1` or `0`; a list field takes the stored value (the id for user, version and similar fields, the exact text for a plain list). A value the field refuses (a URL format, a list value that is not allowed) is `rejected_by_server` with the Server's reason, and nothing else in the same call is saved.
+* **A note in the same call.** `issue note add` takes no `--cf`. To change a field and leave a note, run `issue update ... --cf` and then `issue note add`: they are two journals.
+* **Filter.** `issue list --cf ID=VALUE` needs administrator rights (see Reading).
+* **Plugin data** (story points, sprint, tags, checklists) is not a custom field and is not in `issue get`: use the extension's own commands (`ext list`).
+
 Read `verified` in the result. On exit 9 the write may or may not have happened: `issue get` it before trying again.
 
 ## Time, versions, categories
