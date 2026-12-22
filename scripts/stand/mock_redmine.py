@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mock Redmine for smoke.py and the scripts/stand/*.sh stands. Run directly: prints PORT=<n> and serves until killed."""
-import json, os, re, threading, urllib.parse
+import json, os, re, socketserver, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 KEY = os.environ.get("MOCK_API_KEY", "k3y")  # per-instance credentials and label let tests run two distinct Servers
@@ -807,8 +807,14 @@ class H(BaseHTTPRequestHandler):
     def close_connection_without_reply(self):
         self.close_connection = True; self.connection.shutdown(2)
 
+class Server(HTTPServer):
+    def server_bind(self):
+        """HTTPServer asks DNS for the host name here, which takes many seconds on a macOS CI runner."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
 def start():
-    srv = HTTPServer(("127.0.0.1", 0), H)
+    srv = Server(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, srv.server_address[1]
 

@@ -25,7 +25,7 @@ Runtime env set by Herdr (only when it hosts the pane): `HERDR_WORKSPACE_ID`, `H
 
 ## Branches and CI
 
-On GitHub: `feature/<name>` and `fix/<name>` branch from `dev` and return to it by pull request; `dev` goes to `master` (default) by pull request. `.github/workflows/ci.yml` runs on every pull request to `dev` or `master` and on pushes to them: fmt, clippy, tests, smoke and all stands on macOS; clippy, unit tests and smoke on Linux. A new stand named `p<N>-<N>.sh` is picked up by itself.
+On GitHub: `feature/<name>` and `fix/<name>` branch from `dev` and return to it by pull request; `dev` goes to `master` (default) by pull request. `.github/workflows/ci.yml` runs on every pull request to `dev` or `master` and on pushes to `master`: fmt, clippy, tests, smoke and all stands on macOS; clippy, unit tests and smoke on Linux. A new stand named `p<N>-<N>.sh` is picked up by itself.
 
 ## Architecture
 
