@@ -1,5 +1,6 @@
 //! Markdown and Textile (via a Markdown conversion) rendered to styled lines; fenced code is syntax-highlighted.
 use crate::rm::clean;
+use crate::theme::*;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -61,7 +62,7 @@ fn theme() -> &'static syntect::highlighting::Theme {
     T.get_or_init(two_face::theme::extra).get(two_face::theme::EmbeddedThemeName::CatppuccinMocha)
 }
 
-const CODE_BG: Color = Color::Rgb(30, 30, 46);
+const CODE_BG: Color = SURFACE0;
 
 fn highlight(code: &str, lang: &str) -> Vec<Line<'static>> {
     let ss = syntaxes();
@@ -214,7 +215,7 @@ impl R {
     fn prefix(&mut self) -> Vec<Span<'static>> {
         let mut p = vec![];
         for _ in 0..self.quote {
-            p.push(Span::styled("▎ ", Style::default().fg(Color::DarkGray)));
+            p.push(Span::styled("▎ ", Style::default().fg(MUTED)));
         }
         let depth = self.lists.len();
         if depth > 0 {
@@ -289,12 +290,12 @@ impl R {
                 let st = if ri == 0 { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
                 sp.push(Span::styled(format!(" {c}{} ", " ".repeat(pad)), st));
                 if i + 1 < n {
-                    sp.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+                    sp.push(Span::styled("│", Style::default().fg(MUTED)));
                 }
             }
             self.lines.push(Line::from(sp));
             if ri == 0 {
-                self.lines.push(Line::from(Span::styled(w.iter().map(|x| "─".repeat(x + 2)).collect::<Vec<_>>().join("┼"), Style::default().fg(Color::DarkGray))));
+                self.lines.push(Line::from(Span::styled(w.iter().map(|x| "─".repeat(x + 2)).collect::<Vec<_>>().join("┼"), Style::default().fg(MUTED))));
             }
         }
         self.lines.push(Line::default());
@@ -314,9 +315,9 @@ fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
                 Tag::Heading { level, .. } => {
                     r.flush();
                     let c = match level {
-                        HeadingLevel::H1 => Color::Rgb(245, 194, 231),
-                        HeadingLevel::H2 => Color::Rgb(250, 179, 135),
-                        _ => Color::Rgb(137, 180, 250),
+                        HeadingLevel::H1 => PINK,
+                        HeadingLevel::H2 => PEACH,
+                        _ => ACCENT,
                     };
                     let mut st = Style::default().fg(c).add_modifier(Modifier::BOLD);
                     if level == HeadingLevel::H1 {
@@ -358,7 +359,7 @@ fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
                 Tag::Strikethrough => r.styles.push(r.style().add_modifier(Modifier::CROSSED_OUT)),
                 Tag::Link { dest_url, .. } => {
                     r.link.push(dest_url.to_string());
-                    r.styles.push(r.style().fg(Color::Rgb(137, 180, 250)).add_modifier(Modifier::UNDERLINED));
+                    r.styles.push(r.style().fg(ACCENT).add_modifier(Modifier::UNDERLINED));
                 }
                 Tag::Image { dest_url, .. } => {
                     r.link.push(dest_url.to_string());
@@ -394,7 +395,7 @@ fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
                 TagEnd::CodeBlock => {
                     if let Some((lang, body)) = r.code.take() {
                         if !lang.is_empty() {
-                            r.lines.push(Line::from(Span::styled(format!(" {lang} "), Style::default().fg(Color::DarkGray).bg(CODE_BG))));
+                            r.lines.push(Line::from(Span::styled(format!(" {lang} "), Style::default().fg(MUTED).bg(CODE_BG))));
                         }
                         r.lines.extend(highlight(&body, &lang));
                         r.lines.push(Line::default());
@@ -416,7 +417,7 @@ fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
                     if let Some(u) = r.link.pop() {
                         let shown = r.cur.last().map(|s| s.content.to_string()).unwrap_or_default();
                         if shown != u {
-                            r.cur.push(Span::styled(format!(" ({u})"), Style::default().fg(Color::DarkGray)));
+                            r.cur.push(Span::styled(format!(" ({u})"), Style::default().fg(MUTED)));
                         }
                     }
                 }
@@ -442,13 +443,13 @@ fn markdown(src: &str, width: usize) -> Vec<Line<'static>> {
                 if let Some(cell) = &mut r.cell {
                     cell.push_str(&c);
                 } else {
-                    r.cur.push(Span::styled(format!(" {c} "), Style::default().fg(Color::Rgb(249, 226, 175)).bg(CODE_BG)));
+                    r.cur.push(Span::styled(format!(" {c} "), Style::default().fg(YELLOW).bg(CODE_BG)));
                 }
             }
             Event::SoftBreak | Event::HardBreak => r.flush(),
             Event::Rule => {
                 r.flush();
-                r.lines.push(Line::from(Span::styled("─".repeat(40), Style::default().fg(Color::DarkGray))));
+                r.lines.push(Line::from(Span::styled("─".repeat(40), Style::default().fg(MUTED))));
             }
             Event::TaskListMarker(done) => r.cur.push(Span::raw(if done { "[x] " } else { "[ ] " })),
             Event::Html(h) | Event::InlineHtml(h) => {

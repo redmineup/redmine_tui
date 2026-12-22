@@ -29,6 +29,38 @@ pub struct Contract {
 
 const NONE: &[&str] = &[];
 const NONE_IN: &[Input] = &[];
+const LOGIN_APP_PAGE: Input = Input {
+    name: "app_page",
+    ty: "boolean",
+    required: false,
+    values: NONE,
+    default: Some("false"),
+    description: "Log in from the application page (Redmine administrators): the user presses Authorize there, which grants every scope of the application; not with scopes",
+};
+const LOGIN_OOB: Input = Input {
+    name: "oob",
+    ty: "boolean",
+    required: false,
+    values: NONE,
+    default: Some("false"),
+    description: "Paste the code Redmine shows (one line on stdin) instead of waiting for a redirect; the application needs the redirect URI `urn:ietf:wg:oauth:2.0:oob`. `connection add` remembers it, `auth login` uses it once",
+};
+const LOGIN_SCOPES: Input = Input {
+    name: "scopes",
+    ty: "string",
+    required: false,
+    values: NONE,
+    default: Some("auto"),
+    description: "Ask for exactly these scopes (separated by spaces) and remember them for the Connection; `auto` returns to the automatic choice",
+};
+const LOGIN_NO_BROWSER: Input = Input {
+    name: "no_browser",
+    ty: "boolean",
+    required: false,
+    values: NONE,
+    default: Some("false"),
+    description: "Do not open a browser; the authorization URL is printed on stderr (`Authorize at: <url>`)",
+};
 const CONN_FIELDS: &[(&str, &str)] = &[
     ("name", "string"),
     ("url", "string"),
@@ -911,6 +943,85 @@ pub const CONTRACTS: &[Contract] = &[
         open: true,
     },
     Contract {
+        name: "connection.add",
+        kind: "object",
+        schema: "connection.add/v1",
+        inputs: &[
+            Input {
+                name: "name",
+                ty: "string",
+                required: true,
+                values: NONE,
+                default: None,
+                description: "Name of the new Connection (no ':' or '/')",
+            },
+            Input {
+                name: "url",
+                ty: "string",
+                required: true,
+                values: NONE,
+                default: None,
+                description: "Address of the Redmine; HTTPS, plain http only for localhost",
+            },
+            Input {
+                name: "client_id",
+                ty: "string",
+                required: true,
+                values: NONE,
+                default: None,
+                description: "The OAuth application's UID",
+            },
+            Input {
+                name: "secret_stdin",
+                ty: "boolean",
+                required: false,
+                values: NONE,
+                default: Some("false"),
+                description: "Read the client secret from the first line of stdin and store it; otherwise it comes from REDMINE_OAUTH_CLIENT_SECRET_<NAME>, or is not sent (non-confidential application)",
+            },
+            Input {
+                name: "port",
+                ty: "integer",
+                required: false,
+                values: NONE,
+                default: Some("53682"),
+                description: "Loopback port of the redirect",
+            },
+            Input {
+                name: "no_login",
+                ty: "boolean",
+                required: false,
+                values: NONE,
+                default: Some("false"),
+                description: "Only save the Connection",
+            },
+            LOGIN_NO_BROWSER,
+            LOGIN_OOB,
+            LOGIN_SCOPES,
+            LOGIN_APP_PAGE,
+        ],
+        fields: &[
+            ("connection", "string"),
+            ("saved", "boolean"),
+            ("active", "boolean"),
+            ("logged_in", "boolean"),
+            ("stored", "string"),
+            ("expires_at", "integer"),
+            ("scopes", "array"),
+            ("env_tokens_set", "string"),
+            ("dry_run", "boolean"),
+            ("guaranteed", "boolean"),
+            ("profile", "string"),
+            ("would_add", "object"),
+        ],
+        minimal: NONE,
+        standard: NONE,
+        caveats: &[
+            "Needs connections.use. OAuth only. The Connection is saved before the login, so a failed login is repeated with `auth login --connection NAME`, not with `connection add`. It becomes the default only when there was none. The client secret is never an argument. For scopes see `auth.login`.",
+        ],
+        open: true,
+    },
+    Contract {
         name: "auth.status",
         kind: "object",
         schema: "auth.status/v1",
@@ -926,7 +1037,7 @@ pub const CONTRACTS: &[Contract] = &[
         minimal: NONE,
         standard: NONE,
         caveats: &[
-            "`user` is present only when authenticated, `reason` only when the Server refused the credentials. Credential values are never shown.",
+            "`user` is present only when authenticated, `reason` only when the Server refused the credentials. Credential values are never shown. `credentials.scopes` lists the granted OAuth scopes; it is absent for tokens stored before they were kept (log in again).",
         ],
         open: true,
     },
@@ -934,25 +1045,19 @@ pub const CONTRACTS: &[Contract] = &[
         name: "auth.login",
         kind: "object",
         schema: "auth.login/v1",
-        inputs: &[Input {
-            name: "no_browser",
-            ty: "boolean",
-            required: false,
-            values: NONE,
-            default: Some("false"),
-            description: "Do not open a browser; the authorization URL is printed on stderr (`Authorize at: <url>`)",
-        }],
+        inputs: &[LOGIN_NO_BROWSER, LOGIN_OOB, LOGIN_SCOPES, LOGIN_APP_PAGE],
         fields: &[
             ("connection", "string"),
             ("logged_in", "boolean"),
             ("stored", "string"),
             ("expires_at", "integer"),
+            ("scopes", "array"),
             ("env_tokens_set", "string"),
         ],
         minimal: NONE,
         standard: NONE,
         caveats: &[
-            "Needs connections.use. Authorization-code flow with PKCE S256 (a Connection with `oob = true` uses the redirect `urn:ietf:wg:oauth:2.0:oob`: the URL is printed, then the code the Server shows is read from one line of stdin) for a confidential client on the fixed loopback port (ADR-0002); the client secret (optional, for an app made non-confidential in the Redmine database) comes from REDMINE_OAUTH_CLIENT_SECRET_<CONNECTION> or the keyring. Tokens are stored in the keyring and never printed. Redmine older than 6.1 is refused with `oauth_unsupported`. Real-server OAuth is not verified (mock only).",
+            "Needs connections.use. Authorization-code flow with PKCE S256 (a Connection with `oob = true` uses the redirect `urn:ietf:wg:oauth:2.0:oob`: the URL is printed, then the code the Server shows is read from one line of stdin) for a confidential client on a loopback port (ADR-0002); the client secret (optional, for an app made non-confidential in the Redmine database) comes from REDMINE_OAUTH_CLIENT_SECRET_<CONNECTION> or the keyring. Tokens are stored in the keyring and never printed. Redmine older than 6.1 is refused with `oauth_unsupported`. Scopes are automatic: a Server that publishes `/.well-known/oauth-authorization-server` with an endpoint that narrows the request grants what the application has (`admin` is never asked for automatically). Plain Redmine does not tell the application's scopes: the error `scopes_unknown` (exit 10) then asks for `app_page` or `scopes`. `scopes` in the result are those granted; the user's Redmine roles still apply on top, and new scopes of the application need a new login. Real-server OAuth is not verified (mock only).",
         ],
         open: true,
     },
@@ -2520,7 +2625,7 @@ pub const CONTRACTS: &[Contract] = &[
         fields: EXT_FIELDS,
         minimal: &["name", "status", "commands"],
         standard: &[
-            "name", "version", "path", "sha256", "status", "commands", "rest",
+            "name", "version", "path", "sha256", "status", "commands", "rest", "screens", "scopes",
         ],
         caveats: &[
             "status is ok, changed (content differs from the registered hash: it will not run) or missing. Nothing is executed.",
@@ -2593,6 +2698,8 @@ const EXT_FIELDS: &[(&str, &str)] = &[
     ("status", "string"),
     ("commands", "array"),
     ("rest", "array"),
+    ("screens", "array"),
+    ("scopes", "array"),
 ];
 
 const STATES: &[(&str, &str)] = &[

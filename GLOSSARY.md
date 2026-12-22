@@ -23,7 +23,7 @@ The confidential application an administrator registers on the Server, giving th
 _Avoid_: OAuth client, app
 
 **Scope**:
-A Redmine permission name that an OAuth application may use on the user's behalf; the user's own permissions still apply on top.
+A Redmine permission name that an OAuth application may use on the user's behalf; the user's own permissions still apply on top. **Granted scopes** are those the Server gave at Login.
 _Avoid_: role, access level
 
 **Credential**:
@@ -307,10 +307,30 @@ _Avoid_: plugin, extension (alone: that is a RedmineUP plugin on the Server), ad
 The one directory holding `config.toml` (the **Connections**, the active one), the local database and the extension registry: `REDMINE_TUI_CONFIG_DIR`, else `~/.config/redmine-tui`. The same for the TUI, the CLI and Agents, in and out of Herdr; Herdr is never asked for it (ADR-0014).
 _Avoid_: plugin config dir, herdr config
 
+**Screen**:
+A read-only view an **Extension executable** declares (`screens` in its `commands` answer) and the TUI draws: a **Board** or a **Series**. It takes the selected **Scope** of the Project. The core draws only what was declared and knows no extension by name (ADR-0016).
+_Avoid_: page, dashboard, report
+
+**Board**:
+The kind of Screen that shows Issues in columns; each item may carry a short badge and a **Board color**. Items can be moved by a **Move** the extension declares.
+_Avoid_: Kanban (the Agile plugin's word)
+
+**Series**:
+The kind of Screen that shows one chart: labelled x values and named number rows drawn as line, area or bar. Its numbers are computed by the extension and may differ from the plugin's own charts; the Screen says so.
+_Avoid_: graph, plot
+
+**Scope**:
+A named set of a Project's Issues that an **Extension executable** declares (title, a read command listing the choices, the Server filter that selects its Issues). The user picks one in the Project context; it narrows the Issue list and is the parameter of Screens. The Agile extension declares its **Sprints** as a Scope.
+_Avoid_: filter (a Scope is chosen from a declared list), group
+
+**Move**:
+A change of an Issue that an extension declares for a Board (to another column) or a Scope (to another choice): a write command that takes the Issue and the target value. The TUI asks for confirmation, writes under the `developer` Profile, never retries an unanswered write and shows the reloaded Server copy (ADR-0012).
+_Avoid_: drag, transition
+
 ### Deferred (decided, not built)
 
 **Extension**:
-A RedmineUP plugin installed on the Server (Helpdesk, Checklists, Tags). Supported through **Extension executables**, not in the TUI.
+A RedmineUP plugin installed on the Server (Helpdesk, Checklists, Tags). Supported through **Extension executables**; what an executable declares as **Screens** and **Scopes** the TUI draws.
 _Avoid_: plugin (ambiguous with Herdr plugins), addon
 
 **Helpdesk ticket**:
@@ -326,5 +346,21 @@ An editable Note summarising an Agent session's work, posted only after confirma
 _Avoid_: report, status update
 
 **Checklist item**, **Tag**:
-Extension data on an Issue: items whose done state can be toggled, and labels that can be attached or removed. Both exist as **Extension executables** (CLI only); a Tag is not in the issue JSON, so a Tag write is checked through the `issue_tags` filter.
+Extension data on an Issue: items whose done state can be toggled, and labels that can be attached or removed. Both exist as **Extension executables** (CLI only so far); a Tag is not in the issue JSON, so a Tag write is checked through the `issue_tags` filter.
 _Avoid_: subtask, label
+
+**Sprint**:
+A time-boxed set of Issues of a Project, defined by the Agile extension (name, start and end date, status open, active or closed, sharing with other Projects). An Issue is in at most one Sprint.
+_Avoid_: iteration, milestone (a Version is a different thing)
+
+**Card**:
+An Issue as drawn on an Agile board; it carries **Story points**, a **Sprint** and a **Board color**. The word is only for the board: elsewhere it is an Issue.
+_Avoid_: ticket, task
+
+**Story points**:
+A whole number (0 or more) estimating the size of a Card, kept by the Agile extension, not in the issue JSON.
+_Avoid_: estimate, points (estimated hours are a different field)
+
+**Board color**:
+The color of a Card on an Agile board, one of a fixed set, or none.
+_Avoid_: label, tag (a **Tag** is a different thing)

@@ -145,3 +145,18 @@ fn bad_arguments_make_no_writes_and_server_refusals_keep_their_code() {
         assert_eq!((o.code, o.ext_code()), (14, json!(code)), "{}", o.stderr);
     }
 }
+
+#[test]
+fn every_command_carries_its_own_caveats_in_the_schema() {
+    let s = stand();
+    for (cmd, word) in [
+        ("checklists.list", "Untrusted"),
+        ("checklists.done", "verified"),
+        ("checklists.add", "position"),
+        ("checklists.delete", "undoable"),
+    ] {
+        let sc = s.run(&["schema", cmd, "--format", "json"]);
+        let c = sc.json()["data"]["caveats"].to_string();
+        assert!(c.contains(word), "{cmd}: {c}");
+    }
+}

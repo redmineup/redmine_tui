@@ -3,6 +3,7 @@ use crate::auth::{self, Tokens};
 use crate::cfg::{self, Cfg, Conn};
 use crate::context::{self, CtxItem, Note};
 use crate::rich::{self, Fmt};
+use crate::screens::{self, Data, MoveReq, ScopeDecl, ScopeSel, ScreenDecl};
 use crate::rm::{s, Client, Err};
 use crate::select::{self, Sel};
 use crate::store::{Assoc, Store};
@@ -26,6 +27,8 @@ pub enum View {
     Issues,
     Detail,
     Agents,
+    /// A Screen an extension declared (ADR-0016).
+    Screens,
 }
 
 #[derive(Clone)]
@@ -37,11 +40,20 @@ pub struct Filters {
     pub mine: bool,
     pub sort: Option<(String, bool)>, // (field, descending)
     pub group: Option<String>,
+    /// A Scope an extension declared and the user picked (ADR-0016); narrows the list through its Server filter.
+    pub scope: Option<ScopeSel>,
 }
 
 impl Default for Filters {
     fn default() -> Self {
-        Filters { project: None, query: None, search: None, status: "open".into(), mine: true, sort: None, group: None }
+        Filters { project: None, query: None, search: None, status: "open".into(), mine: true, sort: None, group: None, scope: None }
+    }
+}
+
+impl Filters {
+    /// Whether anything narrows, sorts or groups the list, so that a reset would change it.
+    pub fn any(&self) -> bool {
+        self.mine || self.status != "open" || self.project.is_some() || self.query.is_some() || self.search.is_some() || self.sort.is_some() || self.group.is_some() || self.scope.is_some()
     }
 }
 
@@ -94,10 +106,14 @@ pub struct Field {
     pub secret: bool,
 }
 pub enum FormKind {
-    NewConn,
+    /// `advanced` also shows the rarely needed OAuth fields.
+    NewConn { advanced: bool },
     Search,
     Download(String, String),
     OobCode,
+    Scopes(Conn),
+    /// The client secret the Server asked for; then the login runs again.
+    Secret(Conn),
 }
 pub struct Form {
     pub title: String,
@@ -105,6 +121,30 @@ pub struct Form {
     pub fields: Vec<Field>,
     pub sel: usize,
     pub kind: FormKind,
+}
+
+impl Form {
+    /// Fields on screen: a new Connection shows only those of the chosen auth.
+    pub fn shown(&self, i: usize) -> bool {
+        let FormKind::NewConn { advanced } = self.kind else { return true };
+        let key = self.fields[2].val.trim() == "apikey";
+        match i {
+            0..=2 => true,
+            3 => key,
+            4 | 5 | 8 => !key,
+            _ => !key && advanced,
+        }
+    }
+    /// The next (`d` 1) or previous (-1) shown field, wrapping.
+    fn step(&self, d: isize) -> usize {
+        let n = self.fields.len() as isize;
+        (1..=n).map(|k| (self.sel as isize + d * k).rem_euclid(n) as usize).find(|&i| self.shown(i)).unwrap_or(0)
+    }
+}
+
+/// The authorization address without its query: with automatic scopes the whole of it fills the screen.
+fn short_url(u: &str) -> String {
+    format!("{}?…", u.split('?').next().unwrap_or(u))
 }
 
 #[derive(Clone)]
@@ -119,7 +159,14 @@ pub enum PickKind {
     Agent,
     Relink(i64),
     DeleteConn(String),
+    /// How to log in when the Server does not tell the application's scopes.
+    ScopeSource(Conn),
     Attachment,
+    Scope,
+    Screen,
+    MoveColumn,
+    MoveScope(i64),
+    ConfirmMove(MoveReq),
 }
 pub struct Pick {
     pub title: String,
@@ -148,6 +195,8 @@ pub struct Editor {
     pub title: String,
     pub buf: String,
     pub kind: EdKind,
+    /// Lines scrolled up from the end, where the text is typed; drawing clamps it.
+    pub up: Cell<usize>,
 }
 
 #[derive(Clone)]
@@ -161,8 +210,20 @@ pub struct Ctx {
     pub redact: bool,
     pub budget: usize,
     pub target: Target,
-    pub scroll: u16,
+    pub scroll: Cell<usize>,
     pub att_dir: String,
+}
+
+impl Editor {
+    /// Down is positive, as for every other scroll.
+    fn scroll_by(&self, d: i32) {
+        self.up.set(self.up.get().saturating_add_signed(-d as isize));
+    }
+}
+impl Ctx {
+    fn scroll_by(&self, d: i32) {
+        self.scroll.set(self.scroll.get().saturating_add_signed(d as isize));
+    }
 }
 
 pub enum Modal {
@@ -173,7 +234,7 @@ pub enum Modal {
     Editor(Editor),
     Ctx(Ctx),
     Wait(String),
-    Help,
+    Help(crate::help::Help),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +246,7 @@ pub enum Chip {
     Mine,
     Sort,
     Group,
+    Scope,
 }
 
 /// Click targets registered while drawing (last registered wins).
@@ -208,6 +270,9 @@ pub enum Hit {
     Page(i32),
     Divider,
     IssueLink(i64),
+    Card(usize, usize),
+    Column(usize),
+    ScreenTab(usize),
 }
 
 #[derive(Clone)]
@@ -221,7 +286,26 @@ pub struct Detail {
     pub link_sel: Option<usize>,
 }
 
+/// A Screen being shown: loaded on a background thread (dropping `rx` abandons the answer), selection on a Board.
+pub struct ScreenState {
+    pub decl: ScreenDecl,
+    pub idx: usize,
+    pub project: (i64, String),
+    /// None when no registered extension declares a Scope: the Screen then takes the Project alone.
+    pub scope: Option<ScopeSel>,
+    pub data: Option<Data>,
+    pub err: Option<String>,
+    pub rx: Option<Receiver<Result<Data, String>>>,
+    pub started: Instant,
+    pub col: usize,
+    pub row: usize,
+    pub top: Cell<usize>,
+    pub left: Cell<usize>,
+}
+
 enum OMsg {
+    /// The Server does not tell the application's scopes.
+    AskScopes,
     Url(String),
     Done(Result<Tokens, String>),
 }
@@ -229,7 +313,9 @@ struct Oauth {
     code_tx: std::sync::mpsc::Sender<String>,
     rx: Receiver<OMsg>,
     cancel: Arc<AtomicBool>,
-    name: String,
+    conn: Conn,
+    /// The address shown to the user, for Ctrl+Y.
+    url: String,
 }
 
 pub struct App {
@@ -245,6 +331,11 @@ pub struct App {
     pub detail: Option<Detail>,
     pub statuses: Vec<(i64, String)>,
     pub priorities: Vec<(i64, String)>,
+    /// What registered extensions declared (ADR-0016); empty hides every Screen and Scope feature.
+    pub ui_screens: Vec<ScreenDecl>,
+    pub ui_scopes: Vec<ScopeDecl>,
+    pub scr: Option<ScreenState>,
+    card_drag: Option<(usize, usize)>,
     pub msg: (String, bool),
     pub busy: Option<String>,
     pub expanded: Option<bool>,
@@ -284,6 +375,8 @@ pub struct App {
     dcache: HashMap<i64, Detail>,
     dirty: bool,
     creds: HashMap<String, bool>,
+    /// The scopes granted to each logged-in OAuth Connection, cached with `creds`.
+    pub scopes: HashMap<String, Vec<String>>,
     term: Option<DefaultTerminal>,
     oauth: Option<Oauth>,
     quit: bool,
@@ -295,42 +388,57 @@ fn search_number(t: &str) -> Option<i64> {
     t.trim().trim_start_matches('#').parse().ok()
 }
 
-/// Query for `/issues.json`; `f[]` filters replace the short params, so a text search restates status and "mine" in that form.
-fn issue_params(f: &Filters, sort: String) -> Vec<(&'static str, String)> {
-    let mut q = vec![];
+/// Query for `/issues.json`; `f[]` filters replace the short params, so a text search or a Scope restates status and "mine" in that form.
+fn issue_params(f: &Filters, sort: String) -> Vec<(String, String)> {
+    let mut q: Vec<(String, String)> = vec![];
+    let mut add = |k: &str, v: String| q.push((k.to_string(), v));
     if let Some(n) = f.search.as_deref().and_then(search_number) {
-        q.push(("issue_id", n.to_string()));
-        q.push(("status_id", "*".into()));
+        add("issue_id", n.to_string());
+        add("status_id", "*".into());
     } else if let (Some((id, _, qp)), None) = (&f.query, &f.search) {
-        q.push(("query_id", id.to_string()));
+        add("query_id", id.to_string());
         if let Some(p) = qp.or(f.project.as_ref().map(|p| p.0)) {
-            q.push(("project_id", p.to_string()));
+            add("project_id", p.to_string());
         }
     } else {
-        if let Some(t) = &f.search {
+        if f.search.is_some() || f.scope.is_some() {
             let (op, v) = match f.status.as_str() {
                 "open" => ("o", None),
                 "closed" => ("c", None),
                 "*" => ("*", None),
                 id => ("=", Some(id.to_string())),
             };
-            q.extend([("f[]", "status_id".into()), ("op[status_id]", op.into())]);
-            q.extend(v.map(|v| ("v[status_id][]", v)));
-            if f.mine {
-                q.extend([("f[]", "assigned_to_id".into()), ("op[assigned_to_id]", "=".into()), ("v[assigned_to_id][]", "me".into())]);
+            add("f[]", "status_id".into());
+            add("op[status_id]", op.into());
+            if let Some(v) = v {
+                add("v[status_id][]", v);
             }
-            q.extend([("f[]", "subject".into()), ("op[subject]", "~".into()), ("v[subject][]", t.clone())]);
-        } else {
-            q.push(("status_id", f.status.clone()));
             if f.mine {
-                q.push(("assigned_to_id", "me".into()));
+                add("f[]", "assigned_to_id".into());
+                add("op[assigned_to_id]", "=".into());
+                add("v[assigned_to_id][]", "me".into());
+            }
+            if let Some(t) = &f.search {
+                add("f[]", "subject".into());
+                add("op[subject]", "~".into());
+                add("v[subject][]", t.clone());
+            }
+            if let Some(sc) = &f.scope {
+                add("f[]", sc.decl.filter.clone());
+                add(&format!("op[{}]", sc.decl.filter), "=".into());
+                add(&format!("v[{}][]", sc.decl.filter), sc.value.clone());
+            }
+        } else {
+            add("status_id", f.status.clone());
+            if f.mine {
+                add("assigned_to_id", "me".into());
             }
         }
         if let Some(p) = &f.project {
-            q.push(("project_id", p.0.to_string()));
+            add("project_id", p.0.to_string());
         }
     }
-    q.push(("sort", sort));
+    add("sort", sort);
     q
 }
 
@@ -370,6 +478,10 @@ impl App {
             detail: None,
             statuses: vec![],
             priorities: vec![],
+            ui_screens: screens::declared().0,
+            ui_scopes: screens::declared().1,
+            scr: None,
+            card_drag: None,
             msg: (err.clone(), !err.is_empty()),
             busy: None,
             expanded: None,
@@ -403,6 +515,7 @@ impl App {
             dcache: HashMap::new(),
             dirty: true,
             creds: HashMap::new(),
+            scopes: HashMap::new(),
             term: Some(term),
             oauth: None,
             quit: false,
@@ -427,6 +540,11 @@ impl App {
         self.redraw();
     }
     /// Rows that fit the list pane (unless `fixed_page_size` is set in the config).
+    /// Whether there is a page before (-1) or after (1) this one.
+    pub fn has_page(&self, d: i32) -> bool {
+        if d < 0 { self.issues.offset > 0 } else { self.issues.offset + self.page_size() < self.issues.total }
+    }
+
     pub fn page_size(&self) -> usize {
         if let Some(n) = self.cfg.fixed_page_size {
             return n.clamp(5, 500);
@@ -478,6 +596,9 @@ impl App {
                 self.poll_oauth();
                 self.dirty = true;
             }
+            if self.poll_screen() {
+                self.dirty = true;
+            }
             if let Some((t, id)) = self.pending
                 && t.elapsed() >= Duration::from_millis(250) {
                     self.pending = None;
@@ -507,7 +628,15 @@ impl App {
 
     /// Credential presence is cached: the OS store is never queried from the draw path.
     fn refresh_creds(&mut self) {
-        self.creds = self.cfg.connections.iter().map(|c| (c.name.clone(), cfg::secret_get(&c.name, if c.auth == "apikey" { "api_key" } else { "tokens" }).is_some())).collect();
+        self.creds.clear();
+        self.scopes.clear();
+        for c in &self.cfg.connections {
+            let v = cfg::secret_get(&c.name, if c.auth == "apikey" { "api_key" } else { "tokens" });
+            if let Some(sc) = v.as_deref().filter(|_| c.auth == "oauth").and_then(auth::parse_tokens).and_then(|t| t.scopes()) {
+                self.scopes.insert(c.name.clone(), sc);
+            }
+            self.creds.insert(c.name.clone(), v.is_some());
+        }
     }
 
     fn activate(&mut self, name: &str) {
@@ -520,7 +649,7 @@ impl App {
                 self.user = format!("{} {}", s(&u["user"]["firstname"]), s(&u["user"]["lastname"])).trim().to_string();
                 self.client = Some(c);
                 self.cfg.active = name.to_string();
-                let _ = self.cfg.save();
+                self.save_cfg();
                 self.statuses = self.enums("/issue_statuses.json", "issue_statuses");
                 self.priorities = self.enums("/enumerations/issue_priorities.json", "issue_priorities");
                 self.detail = None;
@@ -548,15 +677,27 @@ impl App {
     }
 
     fn start_login(&mut self, name: &str) {
-        let Some(conn) = self.cfg.conn(name).cloned() else { return };
-        let secret = cfg::credential(name, "client_secret").map(|(s, _)| s);
-        if conn.auth == "oauth" && secret.is_none() {
-            return self.fail("no client secret stored for this Connection: Redmine OAuth applications are confidential, so the token exchange would be refused. Edit the Connection and enter the Secret from the application page");
+        if let Some(c) = self.cfg.conn(name).cloned() {
+            self.login_as(c);
         }
+    }
+
+    /// `l`: a fixed scope list may be out of date, so ask before using it again.
+    fn relogin(&mut self, c: Conn) {
+        if c.passive || auth::fixed_scopes(&c).is_none() {
+            return self.login_as(c);
+        }
+        let items = vec![(format!("Use the saved scopes: {}", c.scopes), "saved".into()), ("Forget them and find the scopes out again".into(), "auto".into())];
+        self.modal = Modal::Pick(Pick::new("Log in", items, PickKind::ScopeSource(c)));
+    }
+
+    /// `conn` is the saved Connection, or a copy with the answer to `OMsg::AskScopes`; a pasted list is saved once the login worked.
+    fn login_as(&mut self, conn: Conn) {
+        let secret = cfg::credential(&conn.name, "client_secret").map(|(s, _)| s);
+        let login = conn.clone();
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
-        let tx2 = tx.clone();
         let (code_tx, code_rx) = channel::<String>();
         std::thread::spawn(move || {
             let read_code = |cancel: &AtomicBool| {
@@ -573,53 +714,100 @@ impl App {
                     }
                 }
             };
-            let r = auth::login(&conn, secret.as_deref(), c2, |u| {
+            let grant = match auth::grant(&login) {
+                Ok(Some(g)) => g,
+                Ok(None) => {
+                    let m = match auth::server_supports_oauth(&login) {
+                        Ok(true) => OMsg::AskScopes,
+                        Ok(false) => OMsg::Done(Err("the Server has no OAuth endpoints (Redmine older than 6.1): use an API key".into())),
+                        Err(e) => OMsg::Done(Err(e)),
+                    };
+                    return drop(tx.send(m));
+                }
+                Err(e) => return drop(tx.send(OMsg::Done(Err(e)))),
+            };
+            let r = auth::login(&login, &grant, secret.as_deref(), c2, |u, _| {
                 let _ = tx.send(OMsg::Url(u));
-            }, &read_code);
-            let _ = tx2.send(OMsg::Done(r));
+            }, true, &read_code);
+            let _ = tx.send(OMsg::Done(r));
         });
-        self.oauth = Some(Oauth { code_tx, rx, cancel, name: name.to_string() });
+        self.oauth = Some(Oauth { code_tx, rx, cancel, conn, url: String::new() });
         self.modal = Modal::Wait("Opening browser for authorization…".into());
     }
 
     fn poll_oauth(&mut self) {
-        let mut done = None;
-        if let Some(o) = &self.oauth {
+        let (mut done, mut ask) = (None, None);
+        if let Some(o) = &mut self.oauth {
             while let Ok(m) = o.rx.try_recv() {
+                if let OMsg::Url(u) = &m {
+                    o.url = u.clone();
+                }
                 match m {
-                    OMsg::Url(u) if self.cfg.conn(&o.name).is_some_and(|c| c.oob) => {
+                    OMsg::Url(u) if o.conn.oob => {
                         self.modal = Modal::Form(Form {
                             title: "Authorization code".into(),
-                            help: if self.cfg.conn(&o.name).is_some_and(|c| c.passive) {
+                            help: if o.conn.passive {
                                 format!("Open the application page and press Authorize:\n{u}\n\nThen paste the Authorization code it shows. Enter = submit, Esc = cancel.")
                             } else {
-                                format!("The browser was opened (if not, visit):\n{u}\n\nApprove the application, then paste the code shown by Redmine. Enter = submit, Esc = cancel.")
+                                format!("The browser was opened (if not, Ctrl+Y copies the address):\n{}\n\nApprove the application, then paste the code shown by Redmine. Enter = submit, Esc = cancel.", short_url(&u))
                             },
                             fields: vec![Field { label: "Code".into(), val: String::new(), secret: false }],
                             sel: 0,
                             kind: FormKind::OobCode,
                         });
                     }
-                    OMsg::Url(u) if self.cfg.conn(&o.name).is_some_and(|c| c.passive) => {
+                    OMsg::Url(u) if o.conn.passive => {
                         self.modal = Modal::Wait(format!("Waiting for Authorize. Open the application page and press Authorize:\n\n{u}\n\nEsc cancels."))
                     }
-                    OMsg::Url(u) => self.modal = Modal::Wait(format!("Authorize in the browser (opened automatically). If it did not open, visit:\n\n{u}\n\nEsc cancels.")),
-                    OMsg::Done(r) => done = Some((o.name.clone(), r)),
+                    OMsg::Url(u) => self.modal = Modal::Wait(format!("Authorize in the browser (opened automatically). If it did not open, Ctrl+Y copies the address:\n\n{}\n\n{}Esc cancels.", short_url(&u), if auth::fixed_scopes(&o.conn).is_some() { "If Redmine calls the scope invalid, the application lacks one of the listed scopes.\n" } else { "" })),
+                    OMsg::AskScopes => ask = Some(o.conn.clone()),
+                    OMsg::Done(r) => done = Some((o.conn.clone(), r)),
                 }
             }
         }
-        if let Some((name, r)) = done {
+        if let Some(c) = ask {
+            self.oauth = None;
+            let items = vec![
+                ("Administrator: press Authorize on its page (grants all its scopes)".into(), "page".into()),
+                ("I have the list of scopes from the administrator: paste it".into(), "list".into()),
+            ];
+            self.modal = Modal::Pick(Pick::new("This Redmine does not tell the application's scopes", items, PickKind::ScopeSource(c)));
+        }
+        if let Some((conn, r)) = done {
             self.oauth = None;
             self.modal = Modal::None;
+            let name = conn.name.clone();
             match r {
-                Ok(t) => match cfg::secret_set(&name, "tokens", &serde_json::to_string(&t).unwrap_or_default()) {
+                Ok(t) => match auth::save_tokens(&name, &t) {
                     Ok(_) => {
+                        let saved = self.cfg.sync().and_then(|_| {
+                            if let Some(c) = self.cfg.connections.iter_mut().find(|c| c.name == name) {
+                                c.scopes = conn.scopes;
+                            }
+                            self.cfg.save()
+                        });
                         self.refresh_creds();
-                        self.activate(&name)
+                        self.activate(&name);
+                        if let Err(e) = saved {
+                            self.fail(e);
+                        } else if let Some(w) = t.admin_warning().filter(|_| self.client.is_some()) {
+                            self.fail(w);
+                        }
                     }
                     Err(e) => self.fail(format!("cannot store token in OS credential store: {e}")),
                 },
-                Err(e) => self.fail(format!("login failed: {e}")),
+                Err(e) => {
+                    if e == auth::BAD_CLIENT {
+                        self.modal = Modal::Form(Form {
+                            title: "Client secret".into(),
+                            help: "The Server wants a client secret for this application, and it is missing or wrong. Paste it (Redmine shows it only once, when the application is created), or have the application made non-confidential on the Server (oauth_applications.confidential = false) and log in again. Enter = save and log in again, Esc = cancel.".into(),
+                            fields: vec![Field { label: "Client secret".into(), val: String::new(), secret: true }],
+                            sel: 0,
+                            kind: FormKind::Secret(conn),
+                        });
+                    }
+                    self.fail(format!("login failed: {e}"))
+                }
             }
         }
     }
@@ -694,7 +882,8 @@ impl App {
         let (off, lim) = (self.issues.offset, self.page_size());
         self.loaded_ps = lim;
         let c = self.client.as_ref().unwrap();
-        let q = issue_params(&f, self.sort_param());
+        let owned = issue_params(&f, self.sort_param());
+        let q: Vec<(&str, String)> = owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let r = c.list("/issues.json", "issues", &q, off, lim);
         self.busy = None;
         match r {
@@ -752,10 +941,16 @@ impl App {
         }
     }
 
+    fn save_cfg(&mut self) {
+        if let Err(e) = self.cfg.sync().and_then(|_| self.cfg.save()) {
+            self.fail(e);
+        }
+    }
+
     fn resize_split(&mut self, d: i32) {
         self.split = (self.split as i32 + d).clamp(20, 80) as u16;
         self.cfg.split = self.split;
-        let _ = self.cfg.save();
+        self.save_cfg();
     }
 
     /// Previous/next issue from the detail pane; crosses page edges.
@@ -792,13 +987,17 @@ impl App {
 
     fn clear_chip(&mut self, c: &Chip) {
         match c {
-            Chip::Project => self.filters.project = None,
+            Chip::Project => {
+                self.filters.project = None;
+                self.filters.scope = None;
+            }
             Chip::Query => self.filters.query = None,
             Chip::Search => self.filters.search = None,
             Chip::Status => self.filters.status = "open".into(),
             Chip::Mine => self.filters.mine = false,
             Chip::Sort => self.filters.sort = None,
             Chip::Group => self.filters.group = None,
+            Chip::Scope => self.filters.scope = None,
         }
         self.refilter();
     }
@@ -815,6 +1014,7 @@ impl App {
             }
             Chip::Sort => self.pick_sort(),
             Chip::Group => self.pick_group(),
+            Chip::Scope => self.pick_scope(),
         }
     }
 
@@ -1134,10 +1334,22 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) if self.dragging => {
                 self.dragging = false;
                 self.cfg.split = self.split;
-                let _ = self.cfg.save();
+                self.save_cfg();
                 return;
             }
             _ => {}
+        }
+        if let Some((from, _)) = self.card_drag
+            && m.kind == MouseEventKind::Up(MouseButton::Left)
+        {
+            self.card_drag = None;
+            if let Some(Hit::Card(c, _) | Hit::Column(c)) = self.hit_at(m.column, m.row)
+                && c != from
+                && matches!(self.modal, Modal::None)
+            {
+                self.begin_move_column(c);
+            }
+            return;
         }
         let Some(h) = self.hit_at(m.column, m.row) else { return };
         if matches!(h, Hit::Divider) && m.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -1238,6 +1450,18 @@ impl App {
                 }
             }
             Hit::AgentRow(i) => self.arow_sel = i,
+            Hit::Card(c, r) => {
+                if let Some(s) = self.scr.as_mut() {
+                    s.col = c;
+                    s.row = r;
+                }
+                self.card_drag = Some((c, r));
+                if dbl {
+                    self.card_open();
+                }
+            }
+            Hit::Column(c) => self.select_column(c),
+            Hit::ScreenTab(i) => self.open_screen(i),
             Hit::IssueLink(id) => self.follow_link(id),
             Hit::PickArea | Hit::TreeArea | Hit::Divider | Hit::None => {}
         }
@@ -1254,12 +1478,17 @@ impl App {
                 let n = t.visible().len();
                 t.sel = mv(t.sel, n);
             }
+            (Modal::Help(h), _) => h.scroll_by(d),
+            (Modal::Editor(e), _) => e.scroll_by(d),
+            (Modal::Ctx(c), Hit::PickArea) => c.sel = mv(c.sel, c.items.len()),
+            (Modal::Ctx(c), _) => c.scroll_by(d),
             (Modal::None, Hit::DetailArea | Hit::Tab(_)) => {
                 if let Some(dt) = self.detail.as_mut() {
                     dt.scroll = (dt.scroll as i32 + d).max(0) as u16;
                 }
             }
             (Modal::None, Hit::ListArea | Hit::Row(_) | Hit::Header(_)) => self.issues.sel = mv(self.issues.sel, self.issues.rows.len()),
+            (Modal::None, Hit::Card(..) | Hit::Column(_)) => self.move_row(d.signum()),
             _ => {}
         }
     }
@@ -1269,11 +1498,16 @@ impl App {
     fn paste(&mut self, t: &str) {
         match &mut self.modal {
             Modal::Form(f) => {
-                let c: String = t.chars().filter(|c| !c.is_control()).collect();
+                // a pasted list may come as lines
+                let c: String = t.trim_matches(['\n', '\r']).chars().map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c }).filter(|c| !c.is_control()).collect();
                 f.fields[f.sel].val.push_str(&c);
             }
-            Modal::Editor(e) => e.buf.push_str(&t.replace('\r', "")),
+            Modal::Editor(e) => {
+                e.buf.push_str(&t.replace('\r', ""));
+                e.up.set(0);
+            }
             Modal::Pick(p) if p.filtering => p.filter.push_str(&t.replace(['\n', '\r'], "")),
+            Modal::Help(h) if h.filtering => h.type_text(&t.replace(['\n', '\r'], "")),
             Modal::Tree(tr) if tr.filtering => tr.filter.push_str(&t.replace(['\n', '\r'], "")),
             _ => {}
         }
@@ -1289,7 +1523,7 @@ impl App {
             return self.key_modal(k);
         }
         if let KeyCode::Char('?') = k.code {
-            self.modal = Modal::Help;
+            self.modal = Modal::Help(Default::default());
             return;
         }
         match self.view {
@@ -1297,6 +1531,7 @@ impl App {
             View::Issues => self.key_issues(k),
             View::Detail => self.key_detail(k),
             View::Agents => self.key_agents(k),
+            View::Screens => self.key_screens(k),
         }
         self.follow();
     }
@@ -1314,7 +1549,7 @@ impl App {
             KeyCode::Char('F') => {
                 self.fmt = self.fmt.next();
                 self.cfg.text_format = self.fmt.name().into();
-                let _ = self.cfg.save();
+                self.save_cfg();
                 self.ok(format!("Text format: {}", self.fmt.name()));
             }
             _ => return false,
@@ -1336,7 +1571,12 @@ impl App {
             }
             KeyCode::Char('l') => {
                 if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
-                    if c.auth == "oauth" { self.start_login(&c.name) } else { self.fail("API-key connection: delete and re-add to change the key") }
+                    if c.auth == "oauth" { self.relogin(c) } else { self.fail("API-key connection: delete and re-add to change the key") }
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
+                    if c.auth == "oauth" { self.relogin(Conn { oob: true, ..c }) } else { self.fail("API-key connection: there is no OAuth login") }
                 }
             }
             KeyCode::Char('x') => {
@@ -1367,38 +1607,29 @@ impl App {
         let f = |l: &str, v: &str, secret| Field { label: l.into(), val: v.into(), secret };
         self.modal = Modal::Form(Form {
             title: "New Redmine connection".into(),
-            help: "OAuth (Redmine 6.1+): Administration → Applications → new CONFIDENTIAL app; redirect URI http://127.0.0.1:<port>/callback; tick the scopes below.\nAPI key (older Redmine): My account → API access key; REST API must be enabled.\nRedirect: loopback (default), oob (app registered with urn:ietf:wg:oauth:2.0:oob; you paste the code) authorize (loopback app; you press Authorize on its Redmine page while this waits) or authorize-oob (oob app; press Authorize there and paste the code it shows).\nFill only the fields for the chosen auth. Enter = next/submit, Tab = next, Esc = cancel.".into(),
+            help: "OAuth (Redmine 6.1+): take the client ID and secret from Administration → Applications; the redirect URI there is http://127.0.0.1:53682/callback (loopback) or urn:ietf:wg:oauth:2.0:oob (oob: you paste the code). The secret is needed too, unless the application was made non-confidential. The scopes are found out at login.\nAPI key (older Redmine): My account → API access key.\nEnter = next/submit, Tab = next, Ctrl+A = advanced (scopes, port), Esc = cancel.".into(),
             fields: vec![
                 f("Name", "", false),
                 f("URL (https://…)", "https://", false),
                 f("Auth (oauth|apikey)", "oauth", false),
                 f("API key", "", true),
                 f("OAuth client ID", "", false),
-                f("OAuth client secret (optional)", "", true),
-                f("OAuth scopes", "view_issues edit_issues add_issue_notes", false),
+                f("OAuth client secret", "", true),
+                f("Scopes (empty = auto)", "", false),
                 f("Redirect port", "53682", false),
-                f("Redirect (loopback|oob|authorize|authorize-oob)", "loopback", false),
+                f("Redirect (loopback|oob)", "loopback", false),
             ],
             sel: 0,
-            kind: FormKind::NewConn,
+            kind: FormKind::NewConn { advanced: false },
         });
     }
 
     fn submit_conn(&mut self, f: &Form) -> Result<String, String> {
         let v = |i: usize| f.fields[i].val.trim().to_string();
-        let (name, url, auth) = (v(0), v(1).trim_end_matches('/').to_string(), v(2));
-        if name.is_empty() || name.contains(':') || name.contains('/') {
-            return Err("name required (no ':' or '/')".into());
-        }
-        if self.cfg.conn(&name).is_some() {
-            return Err("name already used".into());
-        }
-        let u = url::Url::parse(&url).map_err(|e| format!("bad URL: {e}"))?;
-        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1"));
-        if u.scheme() != "https" && !(u.scheme() == "http" && local) {
-            return Err("HTTPS required (http only for localhost)".into());
-        }
-        let mut c = Conn { name: name.clone(), url, auth: auth.clone(), allow_http: u.scheme() == "http", ..Default::default() };
+        let auth = v(2);
+        self.cfg.sync()?;
+        let mut c = Conn { auth: auth.clone(), ..cfg::new_conn(&self.cfg, &v(0), &v(1))? };
+        let name = c.name.clone();
         match auth.as_str() {
             "apikey" => {
                 if v(3).is_empty() {
@@ -1411,7 +1642,7 @@ impl App {
                     return Err("OAuth needs a client ID".into());
                 }
                 c.client_id = v(4);
-                c.scopes = v(6);
+                c.scopes = auth::parse_scopes(&v(6))?;
                 c.port = v(7).parse().map_err(|_| "bad port")?;
                 (c.oob, c.passive) = match v(8).as_str() {
                     "oob" => (true, false),
@@ -1481,6 +1712,8 @@ impl App {
             KeyCode::Char('f') => self.pick_status_filter(),
             KeyCode::Char('s') => self.pick_sort(),
             KeyCode::Char('G') => self.pick_group(),
+            KeyCode::Char('S') if !self.ui_scopes.is_empty() => self.pick_scope(),
+            KeyCode::Char('B') if self.screens_ready() => self.pick_screen(),
             KeyCode::Char('x') => {
                 self.filters = Filters { mine: false, ..Filters::default() };
                 self.refilter();
@@ -1602,7 +1835,7 @@ impl App {
             KeyCode::Char('o') => self.browse(id),
             KeyCode::Char('Y') => self.copy_ctx(id, None),
             KeyCode::Char('c') => {
-                self.modal = Modal::Editor(Editor { title: format!("Note on #{id}"), buf: self.draft_note.clone(), kind: EdKind::Note });
+                self.modal = Modal::Editor(Editor { title: format!("Note on #{id}"), buf: self.draft_note.clone(), kind: EdKind::Note, up: Cell::new(0) });
             }
             KeyCode::Char('s') => {
                 let allowed: Vec<(String, String)> = issue["allowed_statuses"].as_array().map(|a| a.iter().map(|x| (s(&x["name"]), x["id"].to_string())).collect()).unwrap_or_default();
@@ -1763,7 +1996,7 @@ impl App {
 
     fn open_ctx(&mut self, target: Target) {
         let Some((items, att_dir)) = self.default_ctx_items() else { return };
-        self.modal = Modal::Ctx(Ctx { items, sel: 0, redact: false, budget: self.cfg.context_budget, target, scroll: 0, att_dir });
+        self.modal = Modal::Ctx(Ctx { items, sel: 0, redact: false, budget: self.cfg.context_budget, target, scroll: Cell::new(0), att_dir });
     }
 
     /// Y: the Context as the preview would show it (default selection), or exactly the preview's text when `shown` is given.
@@ -1840,10 +2073,20 @@ impl App {
     // ---------- modals ----------
 
     fn key_modal(&mut self, k: KeyEvent) {
+        if let (KeyCode::Char('y'), true, Some(o)) = (k.code, k.modifiers.contains(KeyModifiers::CONTROL), &self.oauth) {
+            return match agent::copy(&o.url) {
+                Ok(_) => self.ok("Address copied"),
+                Err(e) => self.fail(e),
+            };
+        }
         let m = std::mem::replace(&mut self.modal, Modal::None);
         match m {
             Modal::None => {}
-            Modal::Help => {}
+            Modal::Help(mut h) => {
+                if h.key(k) {
+                    self.modal = Modal::Help(h);
+                }
+            }
             Modal::Wait(t) => {
                 if k.code == KeyCode::Esc {
                     if let Some(o) = self.oauth.take() {
@@ -1864,15 +2107,15 @@ impl App {
                     }
                 }
                 KeyCode::Tab | KeyCode::Down => {
-                    f.sel = (f.sel + 1) % f.fields.len();
+                    f.sel = f.step(1);
                     self.modal = Modal::Form(f);
                 }
                 KeyCode::BackTab | KeyCode::Up => {
-                    f.sel = (f.sel + f.fields.len() - 1) % f.fields.len();
+                    f.sel = f.step(-1);
                     self.modal = Modal::Form(f);
                 }
-                KeyCode::Enter if f.sel + 1 < f.fields.len() => {
-                    f.sel += 1;
+                KeyCode::Enter if f.step(1) > f.sel => {
+                    f.sel = f.step(1);
                     self.modal = Modal::Form(f);
                 }
                 KeyCode::Enter => self.submit_form(f),
@@ -1882,6 +2125,15 @@ impl App {
                 }
                 KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     f.fields[f.sel].val.clear();
+                    self.modal = Modal::Form(f);
+                }
+                KeyCode::Char('a') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let FormKind::NewConn { advanced } = &mut f.kind {
+                        *advanced = !*advanced;
+                    }
+                    if !f.shown(f.sel) {
+                        f.sel = 0;
+                    }
                     self.modal = Modal::Form(f);
                 }
                 KeyCode::Char(c) => {
@@ -1935,15 +2187,27 @@ impl App {
                     EdKind::Note => self.draft_note = e.buf,
                 },
                 (KeyCode::Char('s'), true) => self.submit_editor(e),
+                (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown, _) => {
+                    e.scroll_by(match k.code {
+                        KeyCode::Up => -1,
+                        KeyCode::Down => 1,
+                        KeyCode::PageUp => -10,
+                        _ => 10,
+                    });
+                    self.modal = Modal::Editor(e);
+                }
                 (KeyCode::Enter, _) => {
+                    e.up.set(0);
                     e.buf.push('\n');
                     self.modal = Modal::Editor(e);
                 }
                 (KeyCode::Backspace, _) => {
+                    e.up.set(0);
                     e.buf.pop();
                     self.modal = Modal::Editor(e);
                 }
                 (KeyCode::Char(c), false) => {
+                    e.up.set(0);
                     e.buf.push(c);
                     self.modal = Modal::Editor(e);
                 }
@@ -1962,8 +2226,8 @@ impl App {
                     }
                     KeyCode::Char('x') => c.redact = !c.redact,
                     KeyCode::Char('m') => c.budget += c.budget / 2,
-                    KeyCode::PageDown => c.scroll = c.scroll.saturating_add(10),
-                    KeyCode::PageUp => c.scroll = c.scroll.saturating_sub(10),
+                    KeyCode::PageDown => c.scroll_by(10),
+                    KeyCode::PageUp => c.scroll_by(-10),
                     KeyCode::Enter => return self.send_ctx(c, false),
                     KeyCode::Char('A') => return self.send_ctx(c, true),
                     KeyCode::Char('Y') => {
@@ -1999,7 +2263,24 @@ impl App {
                 }
                 self.modal = Modal::Wait("Exchanging the authorization code…".into());
             }
-            FormKind::NewConn => match self.submit_conn(&f) {
+            FormKind::Scopes(c) => match auth::parse_scopes(&f.fields[0].val) {
+                Ok(s) if !s.is_empty() => self.login_as(Conn { scopes: s, ..c.clone() }),
+                r => {
+                    self.fail(r.err().unwrap_or("enter at least one scope".into()));
+                    self.modal = Modal::Form(f);
+                }
+            },
+            FormKind::Secret(c) => match f.fields[0].val.trim() {
+                "" => {
+                    self.fail("enter the client secret");
+                    self.modal = Modal::Form(f);
+                }
+                v => match cfg::secret_set(&c.name, "client_secret", v) {
+                    Ok(_) => self.login_as(c.clone()),
+                    Err(e) => self.fail(format!("cannot store the client secret: {e}")),
+                },
+            },
+            FormKind::NewConn { .. } => match self.submit_conn(&f) {
                 Ok(name) => {
                     if self.cfg.conn(&name).map(|c| c.auth == "oauth").unwrap_or(false) { self.start_login(&name) } else { self.activate(&name) }
                 }
@@ -2046,6 +2327,9 @@ impl App {
         if let Modal::Tree(t) = m {
             match t.current().map(|n| (n.id, n.name.clone())) {
                 Some(p) => {
+                    if self.filters.project.as_ref().map(|x| x.0) != Some(p.0) {
+                        self.filters.scope = None;
+                    }
                     self.filters.project = Some(p);
                     self.refilter();
                 }
@@ -2184,20 +2468,93 @@ impl App {
                     self.ok("Relinked");
                 }
             }
+            PickKind::ScopeSource(mut c) => {
+                match val.as_str() {
+                    "saved" => return self.login_as(c),
+                    "auto" => {
+                        c.scopes.clear();
+                        return self.login_as(c);
+                    }
+                    "page" => {
+                        c.passive = true;
+                        return self.login_as(c);
+                    }
+                    _ => {}
+                }
+                self.modal = Modal::Form(Form {
+                    title: "Scopes of the application".into(),
+                    help: "Permission names ticked in the application, separated by spaces, e.g. view_issues edit_issues. All of them must be ticked there. Enter = log in, Esc = cancel.".into(),
+                    fields: vec![Field { label: "Scopes".into(), val: String::new(), secret: false }],
+                    sel: 0,
+                    kind: FormKind::Scopes(c),
+                });
+            }
             PickKind::DeleteConn(name) => {
                 if val == "y" {
                     for k in ["tokens", "api_key", "client_secret"] {
                         cfg::secret_del(&name, k);
                     }
+                    let synced = self.cfg.sync();
                     self.cfg.connections.retain(|c| c.name != name);
                     if self.cfg.active == name {
                         self.cfg.active.clear();
                         self.client = None;
                     }
-                    let _ = self.cfg.save();
+                    if let Err(e) = synced.and_then(|_| self.cfg.save()) {
+                        return self.fail(e);
+                    }
                     self.refresh_creds();
                     self.conn_sel = 0;
                     self.ok(format!("Deleted {name}"));
+                }
+            }
+            PickKind::Scope => {
+                if val == "-" {
+                    self.filters.scope = None;
+                } else {
+                    let mut it = val.splitn(3, '\x1f');
+                    let idx: usize = it.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
+                    let (value, label) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+                    if let Some(decl) = self.ui_scopes.get(idx).cloned() {
+                        self.filters.scope = Some(ScopeSel { decl, value, label });
+                        self.filters.query = None;
+                    }
+                }
+                if self.view == View::Screens {
+                    self.issues.offset = 0;
+                    self.issues.sel = 0;
+                    self.load_issues();
+                    if self.filters.scope.is_some() {
+                        self.reload_screen();
+                    } else {
+                        self.scr = None;
+                        self.view = View::Issues;
+                    }
+                } else {
+                    self.refilter();
+                }
+            }
+            PickKind::Screen => {
+                if let Ok(i) = val.parse() {
+                    self.open_screen(i);
+                }
+            }
+            PickKind::MoveColumn => {
+                if let Ok(i) = val.parse() {
+                    self.begin_move_column(i);
+                }
+            }
+            PickKind::MoveScope(id) => {
+                let mut it = val.splitn(2, '\x1f');
+                let (value, name) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+                let command = self.scr.as_ref().and_then(|s| s.scope.as_ref().and_then(|x| x.decl.mv.clone()));
+                if let Some(command) = command {
+                    self.confirm_move(MoveReq { command, id, value, what: format!("#{id} → {name}") });
+                }
+            }
+            PickKind::ConfirmMove(req) => {
+                if val == "y" {
+                    self.run_move(req);
                 }
             }
             PickKind::Attachment => {
@@ -2205,6 +2562,254 @@ impl App {
                 let home = std::env::var("HOME").unwrap_or_default();
                 self.modal = Modal::Form(Form { title: "Download attachment".into(), help: "Choose where to save it. Existing files are never overwritten.".into(), fields: vec![Field { label: "Save to".into(), val: format!("{home}/Downloads/{name}"), secret: false }], sel: 0, kind: FormKind::Download(name, url) });
             }
+        }
+    }
+
+    // ---------- extension screens, scopes and moves (ADR-0016) ----------
+
+    fn pick_scope(&mut self) {
+        if self.ui_scopes.is_empty() || self.client.is_none() {
+            return;
+        }
+        let Some((pid, _)) = self.filters.project.clone() else {
+            return self.fail("Pick a project first (P): a Scope belongs to a project");
+        };
+        self.busy("Loading choices…");
+        let conn = self.cfg.active.clone();
+        let mut items = vec![("(no scope)".to_string(), "-".to_string())];
+        let mut err = None;
+        for (i, d) in self.ui_scopes.iter().enumerate() {
+            match screens::call(&d.list_command, json!({"project": pid.to_string()}), false, &conn) {
+                Ok(v) => {
+                    for c in screens::parse_choices(&v) {
+                        let hint = if c.hint.is_empty() { String::new() } else { format!("  ({})", c.hint) };
+                        items.push((format!("{}: {}{hint}", d.title, c.label), format!("{i}\x1f{}\x1f{}", c.value, c.label)));
+                    }
+                }
+                Err(e) => err = Some(e),
+            }
+        }
+        self.busy = None;
+        if let (1, Some(e)) = (items.len(), err) {
+            return self.fail(format!("Scope choices: {e}"));
+        }
+        self.modal = Modal::Pick(Pick::new("Scope", items, PickKind::Scope));
+    }
+
+    /// Screens are offered once there is a Project and, when extensions declare Scopes, a chosen Scope.
+    pub fn screens_ready(&self) -> bool {
+        !self.ui_screens.is_empty() && self.filters.project.is_some() && (self.ui_scopes.is_empty() || self.filters.scope.is_some())
+    }
+
+    fn pick_screen(&mut self) {
+        if self.ui_screens.is_empty() || self.client.is_none() {
+            return;
+        }
+        if self.filters.project.is_none() {
+            return self.fail("Pick a project first (P)");
+        }
+        if self.filters.scope.is_none() && !self.ui_scopes.is_empty() {
+            return self.fail("Pick a Scope first (S): a Screen shows one of its choices");
+        }
+        if self.ui_screens.len() == 1 {
+            return self.open_screen(0);
+        }
+        let items = self.ui_screens.iter().enumerate().map(|(i, d)| (d.title.clone(), i.to_string())).collect();
+        self.modal = Modal::Pick(Pick::new("Screens", items, PickKind::Screen));
+    }
+
+    fn open_screen(&mut self, idx: usize) {
+        let Some(decl) = self.ui_screens.get(idx).cloned() else { return };
+        let Some(project) = self.filters.project.clone() else { return };
+        let scope = self.filters.scope.clone();
+        self.scr = Some(ScreenState { decl, idx, project, scope, data: None, err: None, rx: None, started: Instant::now(), col: 0, row: 0, top: Cell::new(0), left: Cell::new(0) });
+        self.view = View::Screens;
+        self.reload_screen();
+    }
+
+    fn reload_screen(&mut self) {
+        let conn = self.cfg.active.clone();
+        let scope = self.filters.scope.clone();
+        if let Some(s) = self.scr.as_mut() {
+            if scope.is_some() {
+                s.scope = scope;
+            }
+            s.err = None;
+            s.data = None; // never keep drawing the previous sprint's cards while the new ones load
+            s.started = Instant::now();
+            s.rx = Some(screens::spawn_load(s.decl.clone(), s.project.0, s.scope.as_ref().map(|x| x.value.clone()).unwrap_or_default(), conn));
+        }
+    }
+
+    /// Applies a finished load; true when something changed on screen.
+    fn poll_screen(&mut self) -> bool {
+        let Some(s) = self.scr.as_mut() else { return false };
+        let Some(rx) = &s.rx else { return false };
+        match rx.try_recv() {
+            Ok(r) => {
+                s.rx = None;
+                match r {
+                    Ok(d) => {
+                        s.err = None;
+                        if let Data::Board(b) = &d {
+                            s.col = s.col.min(b.columns.len().saturating_sub(1));
+                            if b.columns.get(s.col).is_none_or(|c| c.items.is_empty())
+                                && let Some(first) = b.columns.iter().position(|c| !c.items.is_empty())
+                            {
+                                s.col = first;
+                            }
+                            s.row = s.row.min(b.columns.get(s.col).map_or(0, |c| c.items.len().saturating_sub(1)));
+                        }
+                        s.data = Some(d);
+                    }
+                    Err(e) => s.err = Some(e),
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true, // keeps the elapsed seconds moving
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                s.rx = None;
+                s.err = Some("the loader stopped without an answer".into());
+                true
+            }
+        }
+    }
+
+    pub fn board(&self) -> Option<&screens::Board> {
+        match self.scr.as_ref()?.data.as_ref()? {
+            Data::Board(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn card(&self) -> Option<(&screens::Item, usize)> {
+        let s = self.scr.as_ref()?;
+        let b = self.board()?;
+        Some((b.columns.get(s.col)?.items.get(s.row)?, s.col))
+    }
+
+    fn card_open(&mut self) {
+        if let Some(id) = self.card().map(|c| c.0.id) {
+            self.open_issue(id, false);
+        }
+    }
+
+    fn select_column(&mut self, c: usize) {
+        let n = self.board().map_or(0, |b| b.columns.len());
+        let len = self.board().and_then(|b| b.columns.get(c)).map_or(0, |x| x.items.len());
+        if let Some(s) = self.scr.as_mut()
+            && c < n
+        {
+            s.col = c;
+            s.row = s.row.min(len.saturating_sub(1));
+        }
+    }
+
+    fn move_row(&mut self, d: i32) {
+        let len = self.scr.as_ref().and_then(|s| self.board().and_then(|b| b.columns.get(s.col))).map_or(0, |c| c.items.len());
+        if let Some(s) = self.scr.as_mut() {
+            s.row = (s.row as i32 + d).clamp(0, len.saturating_sub(1) as i32) as usize;
+        }
+    }
+
+    fn key_screens(&mut self, k: KeyEvent) {
+        if self.scr.is_none() {
+            self.view = View::Issues;
+            return;
+        }
+        let ncols = self.board().map_or(0, |b| b.columns.len());
+        let cur = self.scr.as_ref().map_or(0, |s| s.col);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.scr = None; // drops the receiver: a load still running is abandoned
+                self.view = View::Issues;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let n = self.ui_screens.len();
+                let cur_i = self.scr.as_ref().map_or(0, |s| s.idx);
+                let next = if k.code == KeyCode::Tab { (cur_i + 1) % n } else { (cur_i + n - 1) % n };
+                self.open_screen(next);
+            }
+            KeyCode::Char('r') => self.reload_screen(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_row(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_row(-1),
+            KeyCode::Left | KeyCode::Char('h') if cur > 0 => self.select_column(cur - 1),
+            KeyCode::Right | KeyCode::Char('l') if cur + 1 < ncols => self.select_column(cur + 1),
+            KeyCode::Enter => self.card_open(),
+            KeyCode::Char('m') => self.pick_move_column(),
+            KeyCode::Char('s') => self.pick_move_scope(),
+            KeyCode::Char('S') => self.pick_scope(),
+            _ => {
+                self.global(k);
+            }
+        }
+    }
+
+    fn pick_move_column(&mut self) {
+        let Some(s) = self.scr.as_ref() else { return };
+        if s.decl.mv.is_none() {
+            return self.fail("This screen declares no move");
+        }
+        let Some((item, from)) = self.card() else {
+            return self.fail("No card selected");
+        };
+        let Some(b) = self.board() else { return };
+        let items = b.columns.iter().enumerate().filter(|(i, _)| *i != from).map(|(i, c)| (c.title.clone(), i.to_string())).collect();
+        let title = format!("Move #{} to column", item.id);
+        self.modal = Modal::Pick(Pick::new(title, items, PickKind::MoveColumn));
+    }
+
+    fn begin_move_column(&mut self, to: usize) {
+        let Some(s) = self.scr.as_ref() else { return };
+        let Some(command) = s.decl.mv.clone() else {
+            return self.fail("This screen declares no move");
+        };
+        let (Some((item, from)), Some(b)) = (self.card(), self.board()) else { return };
+        let (Some(a), Some(z)) = (b.columns.get(from), b.columns.get(to)) else { return };
+        let req = MoveReq { command, id: item.id, value: z.value.clone(), what: format!("#{}: {} → {}", item.id, a.title, z.title) };
+        self.confirm_move(req);
+    }
+
+    fn pick_move_scope(&mut self) {
+        let Some(s) = self.scr.as_ref() else { return };
+        let Some(sc) = s.scope.as_ref().filter(|x| x.decl.mv.is_some()) else {
+            return self.fail("This screen has no scope to move cards between");
+        };
+        let Some((item, _)) = self.card() else {
+            return self.fail("No card selected");
+        };
+        let (id, pid, list, current) = (item.id, s.project.0, sc.decl.list_command.clone(), sc.value.clone());
+        self.busy("Loading choices…");
+        let r = screens::call(&list, json!({"project": pid.to_string()}), false, &self.cfg.active.clone());
+        self.busy = None;
+        match r {
+            Ok(v) => {
+                let items: Vec<(String, String)> = screens::parse_choices(&v).into_iter().filter(|c| c.value != current).map(|c| (c.label.clone(), format!("{}\x1f{}", c.value, c.label))).collect();
+                if items.is_empty() {
+                    return self.fail("No other choice to move to");
+                }
+                self.modal = Modal::Pick(Pick::new(format!("Move #{id} to"), items, PickKind::MoveScope(id)));
+            }
+            Err(e) => self.fail(format!("Scope choices: {e}")),
+        }
+    }
+
+    fn confirm_move(&mut self, req: MoveReq) {
+        let items = vec![("Move".to_string(), "y".to_string()), ("Cancel".to_string(), "n".to_string())];
+        self.modal = Modal::Pick(Pick::new(format!("Move {}", req.what), items, PickKind::ConfirmMove(req)));
+    }
+
+    /// One write, never retried; the board and the list are reloaded so the Server's copy is what is shown.
+    fn run_move(&mut self, req: MoveReq) {
+        self.busy(&format!("Moving {}…", req.what));
+        let r = screens::call(&req.command, json!({"id": req.id, "value": req.value}), true, &self.cfg.active.clone());
+        self.busy = None;
+        self.reload_screen();
+        self.load_issues();
+        match r {
+            Ok(v) if v["verified"] == json!(true) => self.ok(format!("Moved {}", req.what)),
+            Ok(v) => self.fail(format!("Moved {}, but the Server shows something else ({}): see the reloaded board", req.what, v["mismatched"])),
+            Err(e) => self.fail(format!("Move refused: {e}")),
         }
     }
 
@@ -2238,6 +2843,32 @@ pub fn live_label(l: &Live) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_new_connection_form_walks_only_the_fields_of_the_chosen_auth() {
+        let form = |auth: &str, sel, advanced| Form {
+            title: String::new(),
+            help: String::new(),
+            fields: (0..9).map(|i| Field { label: String::new(), val: if i == 2 { auth.into() } else { String::new() }, secret: false }).collect(),
+            sel,
+            kind: FormKind::NewConn { advanced },
+        };
+        let walk = |auth, adv| (0..9).filter(|&i| form(auth, 0, adv).shown(i)).collect::<Vec<_>>();
+        assert_eq!(walk("apikey", true), [0, 1, 2, 3]);
+        assert_eq!(walk("oauth", false), [0, 1, 2, 4, 5, 8]);
+        assert_eq!(walk("oauth", true), [0, 1, 2, 4, 5, 6, 7, 8]);
+        // from the last shown field the next one is the first: Enter submits there
+        assert_eq!((form("apikey", 3, false).step(1), form("oauth", 8, false).step(1), form("oauth", 5, true).step(1)), (0, 0, 6));
+        assert_eq!((form("oauth", 4, false).step(-1), form("oauth", 0, false).step(-1)), (2, 8));
+    }
+
+    #[test]
+    fn a_reset_is_offered_only_when_it_changes_something() {
+        let clear = Filters { mine: false, ..Filters::default() };
+        assert!(!clear.any());
+        assert!(Filters::default().any(), "mine is on by default");
+        assert!(Filters { status: "*".into(), ..clear.clone() }.any() && Filters { group: Some("status".into()), ..clear }.any());
+    }
+
     fn filters(search: Option<&str>) -> Filters {
         Filters { search: search.map(String::from), ..Filters::default() }
     }
@@ -2249,8 +2880,8 @@ mod tests {
         assert_eq!(section_key('4', true), None);
     }
 
-    fn has(q: &[(&str, String)], k: &str, v: &str) -> bool {
-        q.iter().any(|(a, b)| *a == k && b == v)
+    fn has(q: &[(String, String)], k: &str, v: &str) -> bool {
+        q.iter().any(|(a, b)| a == k && b == v)
     }
 
     #[test]
@@ -2258,21 +2889,36 @@ mod tests {
         let q = issue_params(&filters(Some("printer")), "id".into());
         assert!(has(&q, "f[]", "subject") && has(&q, "op[subject]", "~") && has(&q, "v[subject][]", "printer"));
         assert!(has(&q, "op[status_id]", "o") && has(&q, "v[assigned_to_id][]", "me") && has(&q, "sort", "id"));
-        assert!(!q.iter().any(|(k, _)| *k == "status_id"));
+        assert!(!q.iter().any(|(k, _)| k == "status_id"));
     }
 
     #[test]
     fn number_search_overrides_filters_and_without_search_short_params_stay() {
         let q = issue_params(&filters(Some("#12")), "id".into());
-        assert!(has(&q, "issue_id", "12") && has(&q, "status_id", "*") && !q.iter().any(|(k, _)| *k == "f[]"));
+        assert!(has(&q, "issue_id", "12") && has(&q, "status_id", "*") && !q.iter().any(|(k, _)| k == "f[]"));
         let q = issue_params(&filters(None), "id".into());
         assert!(has(&q, "status_id", "open") && has(&q, "assigned_to_id", "me"));
+    }
+
+    #[test]
+    fn a_scope_is_an_f_filter_and_restates_status_and_mine() {
+        let mut f = filters(None);
+        f.project = Some((1, "alpha".into()));
+        f.scope = Some(ScopeSel {
+            decl: ScopeDecl { ext: "e".into(), name: "n".into(), title: "T".into(), list_command: "e.l".into(), filter: "agile_sprints".into(), mv: None },
+            value: "4".into(),
+            label: "Sprint 4".into(),
+        });
+        let q = issue_params(&f, "id".into());
+        assert!(has(&q, "f[]", "agile_sprints") && has(&q, "op[agile_sprints]", "=") && has(&q, "v[agile_sprints][]", "4"));
+        assert!(has(&q, "op[status_id]", "o") && has(&q, "v[assigned_to_id][]", "me") && has(&q, "project_id", "1"));
+        assert!(!q.iter().any(|(k, _)| k == "status_id" || k == "assigned_to_id"));
     }
 
     #[test]
     fn search_drops_the_saved_query_param() {
         let mut f = filters(Some("x"));
         f.query = Some((7, "q".into(), None));
-        assert!(!issue_params(&f, String::new()).iter().any(|(k, _)| *k == "query_id"));
+        assert!(!issue_params(&f, String::new()).iter().any(|(k, _)| k == "query_id"));
     }
 }

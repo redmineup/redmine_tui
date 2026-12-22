@@ -85,11 +85,60 @@ fn selected(shape: &Shape, o: &Options) -> Result<Option<Vec<String>>, Error> {
             .map(|s| s.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let mut e = err("unknown_field", &format!("unknown field(s): {list}"));
-        e.details = json!({"unknown": unknown, "allowed": shape.fields});
+        let hints: Vec<String> = unknown
+            .iter()
+            .filter_map(|f| field_hint(f, &shape.fields).map(|h| format!("{f}: {h}")))
+            .collect();
+        let hint_text = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(" (did you mean: {})", hints.join("; "))
+        };
+        let mut e = err(
+            "unknown_field",
+            &format!("unknown field(s): {list}{hint_text}"),
+        );
+        e.details = json!({"unknown": unknown, "allowed": shape.fields, "hints": hints});
         return Err(e);
     }
     Ok(Some(req.clone()))
+}
+
+/// The name an agent probably meant: a fixed list of habits from other tools, else an allowed field that contains the word.
+fn field_hint(f: &str, allowed: &[String]) -> Option<String> {
+    let alias = match f {
+        "assignee" | "assigned" | "assigned_to_id" => Some("assigned_to.name"),
+        "journals" | "comments" | "history" => {
+            Some("not a field: use --section notes (issue get) or issue note list")
+        }
+        "custom" | "cf" | "customfields" => Some("custom_fields (add --section custom_fields)"),
+        "version" | "milestone" | "target_version" => Some("fixed_version.name"),
+        "state" => Some("status.name"),
+        "reporter" | "creator" => Some("author.name"),
+        _ => None,
+    };
+    if let Some(a) = alias {
+        return Some(a.to_string());
+    }
+    let near: Vec<&str> = allowed
+        .iter()
+        .filter(|_| f.len() >= 3)
+        .map(String::as_str)
+        .filter(|k| {
+            k.starts_with(&format!("{f}.")) || k.split('.').next() == Some(f) || k.contains(f)
+        })
+        .take(3)
+        .collect();
+    if !near.is_empty() {
+        Some(near.join(", "))
+    } else if ["story", "sprint", "point", "tag", "checklist", "color"]
+        .iter()
+        .any(|w| f.contains(w))
+    {
+        Some("a Server plugin's data is not part of the issue: see `ext list` and `commands --resource <extension>`".to_string())
+    } else {
+        None
+    }
 }
 
 fn pick(v: &Value, path: &str) -> Value {
@@ -686,6 +735,32 @@ mod tests {
         o.fields = Some(vec!["status.name".into(), "id".into()]);
         let v = parse(&render(&rows(), &shape(), &o).unwrap());
         assert_eq!(v["data"][0], json!({"id": 1, "status": {"name": "New"}}));
+    }
+
+    #[test]
+    fn unknown_field_hints_the_name_an_agent_probably_meant() {
+        let allowed: Vec<String> = ["id", "assigned_to.name", "fixed_version.name"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            field_hint("assignee", &allowed).as_deref(),
+            Some("assigned_to.name")
+        );
+        assert!(
+            field_hint("journals", &allowed)
+                .unwrap()
+                .contains("--section notes")
+        );
+        assert!(
+            field_hint("story_points", &allowed)
+                .unwrap()
+                .contains("ext list")
+        );
+        assert_eq!(
+            field_hint("fixed_version", &allowed).as_deref(),
+            Some("fixed_version.name")
+        );
+        assert_eq!(field_hint("zzz", &allowed), None);
     }
 
     #[test]

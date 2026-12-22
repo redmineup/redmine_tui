@@ -108,7 +108,7 @@ impl Client {
             let n = auth::refresh(&self.conn, secret.as_deref(), tokens).map_err(|e| Err::Auth(format!("{e}; run 'auth login' to log in again")))?;
             match from {
                 cfg::Source::Keyring => {
-                    let _ = cfg::secret_set(&self.conn.name, "tokens", &serde_json::to_string(&n).unwrap_or_default());
+                    let _ = auth::save_tokens(&self.conn.name, &n);
                 }
                 cfg::Source::Env(var) => eprintln!(
                     "note: the OAuth tokens came from {var} and were refreshed in memory only; they cannot be persisted from the environment, so update {var} (or run 'auth login') before the old refresh token is needed again"

@@ -74,6 +74,7 @@ redmine_tui ext run tags.find --args '{"tag":"urgent"}'
 | Connections and UI settings | `<config dir>/config.toml` (`[[connection]]`: name, url, auth `oauth`\|`apikey`, client_id, scopes, port, allow_http, oob, passive; plus `active`, `split`, `text_format`, ...) |
 | Associations (issue <-> agent session) | `<config dir>/state.db` (SQLite, local only) |
 | Secrets (API key, OAuth client secret, tokens) | OS keyring, service `redmine-tui` (the older `herdr-redmine` is still read), account `<connection>:<kind>` (`api_key`, `client_secret`, `tokens`) |
+| Secrets in a file instead of the keyring | `secrets = "file"` in `config.toml`: `secrets.json` next to it, 0600 ([ADR-0018](./docs/adr/0018-macos-keychain-through-the-security-tool.md)); log in again after changing it |
 | Secrets without a keyring (CI, containers, tests) | `REDMINE_TUI_SECRET_FILE=<path>`: a 0600 JSON file used instead of the keyring |
 | Secrets from the environment | `REDMINE_API_KEY_<NAME>`, `REDMINE_OAUTH_CLIENT_SECRET_<NAME>`, `REDMINE_OAUTH_TOKENS_<NAME>`; a non-empty variable wins and never falls back. `REDMINE_URL` (+ `REDMINE_API_KEY`) defines an env-only Connection `env` |
 
@@ -85,11 +86,13 @@ Herdr sets `HERDR_WORKSPACE_ID`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`. `REDMINE_TUI
 
 * **API key** (any Redmine): My account -> API access key; the REST API must be enabled.
 * **OAuth** (Redmine 6.1+): Administration -> Applications, then pick the redirect:
-  * `loopback` (default): redirect URI `http://127.0.0.1:<port>/callback` (port 53682 unless set), exact match;
+  * `loopback` (default): redirect URI `http://127.0.0.1:<port>/callback` (port 53682 unless set; Redmine ignores the port of a 127.0.0.1 redirect);
   * `oob`: redirect URI `urn:ietf:wg:oauth:2.0:oob`, you paste the code the Server shows (`oob = true`);
   * `authorize` / `authorize-oob` (`passive = true`): you press Authorize on the application page; no `state`/PKCE is sent.
 
-  The client secret is optional: with a confidential application store it, with an application made non-confidential in the Redmine database the client ID alone is enough. Log in from the TUI (`l` in Connections) or `redmine_tui auth login --no-browser`.
+  You need the address, the client ID and the secret. The scopes are found out at login; when the Redmine does not publish them, an administrator presses Authorize on the application page, or you paste the list ([ADR-0017](./docs/adr/0017-oauth-scopes-are-found-out-at-login.md)). The port and a fixed scope list are under `Ctrl+A` in the form.
+
+  The client secret is optional: with a confidential application store it, with an application made non-confidential in the Redmine database the client ID alone is enough. Log in from the TUI (`l` in Connections, or `o` to paste the code when the application has the `oob` redirect) or `redmine_tui auth login`; `connection add` creates a Connection without the TUI.
 
 Details: [ADR-0002](./docs/adr/0002-confidential-oauth-only.md), [ADR-0015](./docs/adr/0015-credentials-from-the-environment-and-cli-oauth.md), [docs/security.md](./docs/security.md).
 

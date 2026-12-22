@@ -676,7 +676,7 @@ struct IssueListArgs {
     #[arg(long, allow_hyphen_values = true)]
     due: Option<String>,
     /// Custom field filter ID=VALUE (repeatable)
-    #[arg(long)]
+    #[arg(long, alias = "custom-field")]
     cf: Vec<String>,
     /// column[:desc], comma separated
     #[arg(long)]
@@ -711,16 +711,63 @@ impl IssueListArgs {
 enum ConnOp {
     List,
     Current,
-    Use { name: String },
+    Use {
+        name: String,
+    },
+    /// Save a new OAuth Connection and log in (Redmine 6.1+); the client secret comes from stdin or a variable, never argv
+    Add {
+        name: String,
+        /// Address of the Redmine, e.g. https://redmine.example.com
+        #[arg(long)]
+        url: String,
+        /// The application's UID (Administration -> Applications)
+        #[arg(long)]
+        client_id: String,
+        /// Read the client secret from the first line of stdin and store it (omit for a non-confidential application)
+        #[arg(long)]
+        secret_stdin: bool,
+        /// Loopback port of the redirect (default 53682)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Only save the Connection; log in later with `auth login`
+        #[arg(long)]
+        no_login: bool,
+        #[command(flatten)]
+        login: LoginArgs,
+    },
+}
+#[derive(clap::Args, Debug, Clone)]
+struct LoginArgs {
+    /// Do not try to open a browser (headless host); open the printed URL anywhere that can reach this machine's loopback port
+    #[arg(long)]
+    no_browser: bool,
+    /// Paste the code Redmine shows instead of waiting for a redirect; the application needs the redirect URI urn:ietf:wg:oauth:2.0:oob (`connection add` remembers it)
+    #[arg(long)]
+    oob: bool,
+    /// Ask for exactly these scopes (separated by spaces) and remember them; `auto` returns to the automatic choice
+    #[arg(long)]
+    scopes: Option<String>,
+    /// Log in from the application page (administrators): press Authorize there; it grants every scope of the application
+    #[arg(long, conflicts_with = "scopes")]
+    app_page: bool,
+}
+impl LoginArgs {
+    fn opts(&self) -> crate::ops::LoginOpts {
+        crate::ops::LoginOpts {
+            no_browser: self.no_browser,
+            oob: self.oob,
+            scopes: self.scopes.clone(),
+            app_page: self.app_page,
+        }
+    }
 }
 #[derive(Subcommand, Debug)]
 enum AuthOp {
     Status,
     /// OAuth login without the TUI: prints the authorization URL, waits for the redirect on the loopback port
     Login {
-        /// Do not try to open a browser (headless host); open the printed URL anywhere that can reach this machine's loopback port
-        #[arg(long)]
-        no_browser: bool,
+        #[command(flatten)]
+        login: LoginArgs,
     },
     /// Remove the stored OAuth tokens (the client secret stays)
     Logout,
@@ -843,7 +890,7 @@ struct IssueFields {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     private: Option<bool>,
     /// Custom field ID=VALUE (repeatable)
-    #[arg(long)]
+    #[arg(long, alias = "custom-field")]
     cf: Vec<String>,
 }
 
@@ -954,6 +1001,50 @@ pub enum Route {
     Usage(clap::Error),
 }
 
+/// Global flags whose value an agent may glue to the flag in one word (`"--profile developer"`, a shell variable that zsh does not split).
+const SPLIT_FLAGS: &[&str] = &[
+    "--profile",
+    "--connection",
+    "--format",
+    "--view",
+    "--limit",
+    "--offset",
+];
+
+/// Forgives two slips agents make often: `issue note ID` for `issue note add ID`, and a flag with its value in one argument.
+fn normalize_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len() + 1);
+    for (i, a) in args.iter().enumerate() {
+        // The word before may be a text flag (`--text "--profile x"`): then this is its value, not a flag.
+        let after_text_flag = i > 0
+            && args[i - 1].starts_with("--")
+            && !args[i - 1].contains('=')
+            && !SPLIT_FLAGS.contains(&args[i - 1].as_str());
+        match a.split_once(' ') {
+            Some((flag, value))
+                if i > 0
+                    && !after_text_flag
+                    && SPLIT_FLAGS.contains(&flag)
+                    && !value.trim().is_empty()
+                    && !value.trim().contains(' ') =>
+            {
+                out.push(flag.to_string());
+                out.push(value.trim().to_string());
+            }
+            _ => out.push(a.clone()),
+        }
+    }
+    if let Some(i) = out.windows(3).position(|w| {
+        w[0] == "issue"
+            && w[1] == "note"
+            && !w[2].is_empty()
+            && w[2].bytes().all(|b| b.is_ascii_digit())
+    }) {
+        out.insert(i + 2, "add".to_string());
+    }
+    out
+}
+
 pub fn route(args: &[String]) -> Route {
     match args.get(1).map(String::as_str) {
         None => return Route::Tui,
@@ -965,6 +1056,7 @@ pub fn route(args: &[String]) -> Route {
         }
         _ => {}
     }
+    let args = &normalize_args(args);
     match Global::try_parse_from(args) {
         Ok(g) => {
             let page = Paging {
@@ -1129,12 +1221,30 @@ pub fn route(args: &[String]) -> Route {
                 Cmd::Connection {
                     op: ConnOp::Use { name },
                 } => Request::ConnectionUse { name: name.clone() },
+                Cmd::Connection {
+                    op:
+                        ConnOp::Add {
+                            name,
+                            url,
+                            client_id,
+                            secret_stdin,
+                            port,
+                            no_login,
+                            login,
+                        },
+                } => Request::ConnectionAdd(crate::ops::NewConnection {
+                    name: name.clone(),
+                    url: url.clone(),
+                    client_id: client_id.clone(),
+                    secret_stdin: *secret_stdin,
+                    port: port.unwrap_or(0),
+                    no_login: *no_login,
+                    login: login.opts(),
+                }),
                 Cmd::Auth { op: AuthOp::Status } => Request::AuthStatus,
                 Cmd::Auth {
-                    op: AuthOp::Login { no_browser },
-                } => Request::AuthLogin {
-                    no_browser: *no_browser,
-                },
+                    op: AuthOp::Login { login },
+                } => Request::AuthLogin(login.opts()),
                 Cmd::Auth { op: AuthOp::Logout } => Request::AuthLogout,
                 Cmd::User { op: UserOp::Me } => Request::UserMe,
                 Cmd::Project {
@@ -1582,6 +1692,65 @@ pub fn run(g: &Global, req: &Request) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn a_normalized(v: &[&str]) -> Vec<String> {
+        normalize_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn note_without_add_and_glued_flags_are_forgiven() {
+        assert_eq!(
+            a_normalized(&["redmine_tui", "issue", "note", "5", "--file", "n.md"]),
+            ["redmine_tui", "issue", "note", "add", "5", "--file", "n.md"]
+        );
+        assert_eq!(
+            a_normalized(&[
+                "redmine_tui",
+                "--dry-run",
+                "--profile developer",
+                "issue",
+                "get",
+                "5"
+            ]),
+            [
+                "redmine_tui",
+                "--dry-run",
+                "--profile developer",
+                "issue",
+                "get",
+                "5"
+            ],
+            "after a flag that may take text the word is left alone"
+        );
+        assert_eq!(
+            a_normalized(&["redmine_tui", "issue", "note", "list", "5"]),
+            ["redmine_tui", "issue", "note", "list", "5"]
+        );
+        assert_eq!(
+            a_normalized(&["redmine_tui", "--profile developer", "issue", "get", "5"]),
+            ["redmine_tui", "--profile", "developer", "issue", "get", "5"]
+        );
+        assert_eq!(
+            a_normalized(&[
+                "redmine_tui",
+                "issue",
+                "note",
+                "add",
+                "5",
+                "--text",
+                "--profile x"
+            ]),
+            [
+                "redmine_tui",
+                "issue",
+                "note",
+                "add",
+                "5",
+                "--text",
+                "--profile x"
+            ]
+        );
+    }
+
     fn a(v: &[&str]) -> Vec<String> {
         std::iter::once("redmine_tui")
             .chain(v.iter().copied())

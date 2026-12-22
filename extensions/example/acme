@@ -10,7 +10,18 @@ COMMANDS = [{
     "permission": "acme.read",
     "access": "read",
     "inputs": [{"name": "who", "type": "string", "required": True, "description": "who to greet"}],
+}, {
+    "name": "acme.trend",
+    "summary": "Screen: a chart the TUI draws",
+    "permission": "acme.read",
+    "access": "read",
+    "inputs": [{"name": "project", "type": "string", "required": True, "description": "project id"},
+               {"name": "scope", "type": "string", "required": False, "description": "selected Scope value"}],
 }]
+# A Screen is read-only data the TUI draws (docs/extensions.md, "Screens, Scopes and Moves for the TUI"); no Scope is declared here.
+SCREENS = [{"name": "trend", "title": "Trend", "command": "acme.trend", "kind": "series"}]
+TREND = {"title": "Greetings per day", "x": ["Mon", "Tue", "Wed", "Thu"],
+         "series": [{"name": "hello", "values": [2, 5, 3, 8], "style": "line"}], "note": "Made up by the example extension."}
 
 
 def send(obj):
@@ -24,9 +35,12 @@ for line in sys.stdin:
     if method == "initialize":
         send({"id": msg["id"], "result": {"protocol": 1, "name": NAME, "version": "0.1"}})
     elif method == "commands":
-        send({"id": msg["id"], "result": {"commands": COMMANDS}})
+        send({"id": msg["id"], "result": {"commands": COMMANDS, "screens": SCREENS}})
     elif method == "execute":
         args = msg["params"].get("args") or {}
+        if msg["params"].get("command") == "acme.trend":
+            send({"id": msg["id"], "result": TREND})
+            continue
         send({"id": msg["id"], "result": {"greeting": "Hello, %s!" % args.get("who", "world")}})
     elif method == "shutdown":
         send({"id": msg["id"], "result": {}})

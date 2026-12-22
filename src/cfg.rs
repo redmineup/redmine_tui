@@ -10,6 +10,7 @@ pub struct Conn {
     pub auth: String, // "oauth" | "apikey"
     #[serde(default)]
     pub client_id: String,
+    /// Empty: automatic (see `auth::fixed_scopes`).
     #[serde(default)]
     pub scopes: String,
     #[serde(default)]
@@ -43,6 +44,9 @@ pub struct Cfg {
     /// Width of the issue list as a percentage of the body (dragged with the mouse).
     #[serde(default = "d_split")]
     pub split: u16,
+    /// Where secrets are stored: `file` for `secrets.json` in the config dir, anything else the OS credential store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<String>,
     /// The env-only Connection (`REDMINE_URL`), never saved: see ADR-0015.
     #[serde(skip)]
     pub env_conn: Option<Conn>,
@@ -65,7 +69,7 @@ fn d_budget() -> usize {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { active: String::new(), connections: vec![], recent_messages: d_recent(), context_budget: d_budget(), fixed_page_size: None, text_format: d_fmt(), split: d_split(), env_conn: None }
+        Cfg { active: String::new(), connections: vec![], recent_messages: d_recent(), context_budget: d_budget(), fixed_page_size: None, text_format: d_fmt(), split: d_split(), secrets: None, env_conn: None }
     }
 }
 
@@ -84,17 +88,53 @@ pub fn dir() -> PathBuf {
 
 impl Cfg {
     pub fn load() -> Cfg {
-        let mut c: Cfg = std::fs::read_to_string(dir().join("config.toml")).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        let mut c = Cfg::read().ok().flatten().unwrap_or_default();
         c.env_conn = env_conn();
         c
     }
+    /// What config.toml holds now; None when there is no file.
+    pub fn read() -> Result<Option<Cfg>, String> {
+        match std::fs::read_to_string(dir().join("config.toml")) {
+            Ok(s) => toml::from_str(&s).map(Some).map_err(|e| format!("config.toml is not valid, fix it first: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("config.toml: {e}")),
+        }
+    }
+    /// Takes the Connections and the choice of secret store from the file, where another redmine_tui may have changed them since `load`. Call before
+    /// changing one or saving, so that a long-running TUI or login does not undo it.
+    pub fn sync(&mut self) -> Result<(), String> {
+        if let Some(c) = Cfg::read()? {
+            self.connections = c.connections;
+            self.secrets = c.secrets;
+        }
+        Ok(())
+    }
+    /// Refuses to overwrite a file that does not parse: `load` read it as empty.
     pub fn save(&self) -> Result<(), String> {
+        Cfg::read()?;
         let s = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(dir().join("config.toml"), s).map_err(|e| e.to_string())
     }
     pub fn conn(&self, name: &str) -> Option<&Conn> {
         self.connections.iter().find(|c| c.name == name)
     }
+}
+
+/// A new Connection with a checked name and address, not saved yet. Shared by the TUI form and `connection add`.
+pub fn new_conn(cfg: &Cfg, name: &str, url: &str) -> Result<Conn, String> {
+    let (name, url) = (name.trim(), url.trim().trim_end_matches('/'));
+    if name.is_empty() || name.contains(':') || name.contains('/') {
+        return Err("name required (no ':' or '/')".into());
+    }
+    if cfg.conn(name).is_some() {
+        return Err("name already used".into());
+    }
+    let u = url::Url::parse(url).map_err(|e| format!("bad URL: {e}"))?;
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1"));
+    if u.scheme() != "https" && !(u.scheme() == "http" && local) {
+        return Err("HTTPS required (http only for localhost)".into());
+    }
+    Ok(Conn { name: name.into(), url: url.into(), allow_http: u.scheme() == "http", ..Default::default() })
 }
 
 /// Name of the Connection built from `REDMINE_URL`; the unsuffixed credential variables belong to it alone.
@@ -113,7 +153,7 @@ pub fn env_conn() -> Option<Conn> {
         name: ENV_CONN.into(),
         url,
         auth: if client_id.is_some() { "oauth" } else { "apikey" }.into(),
-        scopes: env_nonempty("REDMINE_OAUTH_SCOPES").unwrap_or_else(|| "view_issues edit_issues add_issue_notes".into()),
+        scopes: env_nonempty("REDMINE_OAUTH_SCOPES").map(|s| crate::auth::parse_scopes(&s).unwrap_or(s)).unwrap_or_default(),
         port: env_nonempty("REDMINE_OAUTH_PORT").and_then(|p| p.parse().ok()).unwrap_or(0),
         client_id: client_id.unwrap_or_default(),
         allow_http: env_nonempty("REDMINE_ALLOW_HTTP").as_deref() == Some("1"),
@@ -169,11 +209,11 @@ fn resolve(conn: &str, kind: &str, env: impl Fn(&str) -> Option<String>, stored:
     stored().map(|v| (v, Source::Keyring))
 }
 
-/// Opt-in file store for hosts without an OS keyring (containers, CI, the test stands): `REDMINE_TUI_SECRET_FILE=<path>`
-/// replaces the keyring for every stored secret (`--store-secret`, `auth login`, the TUI). A JSON map, created 0600; the OS
-/// keyring is not touched while it is set. See ADR-0015.
+/// The file that replaces the OS credential store, when one is chosen: `REDMINE_TUI_SECRET_FILE=<path>` (hosts without a
+/// keyring, CI, the test stands), else `secrets = "file"` in config.toml (`secrets.json` next to it). A JSON map, created
+/// 0600; the OS store is not touched while it is set. See ADR-0015 and ADR-0018.
 fn store_path() -> Option<PathBuf> {
-    env_nonempty("REDMINE_TUI_SECRET_FILE").map(PathBuf::from)
+    env_nonempty("REDMINE_TUI_SECRET_FILE").map(PathBuf::from).or_else(|| (Cfg::load().secrets.as_deref() == Some("file")).then(|| dir().join("secrets.json")))
 }
 
 fn file_load(path: &std::path::Path) -> std::collections::BTreeMap<String, String> {
@@ -192,57 +232,117 @@ fn file_save(path: &std::path::Path, m: &std::collections::BTreeMap<String, Stri
     std::fs::rename(&tmp, path).map_err(|e| format!("secret file: {e}"))
 }
 
-// Credentials live in the OS store, one entry per connection and kind (api_key, client_secret, tokens).
-fn entry(conn: &str, kind: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, &format!("{conn}:{kind}")).map_err(|e| e.to_string())
+/// The OS credential store, one entry per Connection and kind (api_key, client_secret, tokens).
+#[cfg(not(target_os = "macos"))]
+mod os_store {
+    fn entry(service: &str, account: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(service, account).map_err(|e| e.to_string())
+    }
+    pub fn get(service: &str, account: &str) -> Option<String> {
+        entry(service, account).ok()?.get_password().ok()
+    }
+    pub fn set(service: &str, account: &str, v: &str) -> Result<(), String> {
+        entry(service, account)?.set_password(v).map_err(|e| e.to_string())
+    }
+    pub fn del(service: &str, account: &str) {
+        if let Ok(e) = entry(service, account) {
+            let _ = e.delete_credential();
+        }
+    }
 }
+
+/// The macOS keychain through Apple's `security` tool, as gh and glab do (ADR-0018). An entry belongs to the program that
+/// made it, known by its signature; ours changes with every build, that of `security` does not.
+#[cfg(target_os = "macos")]
+mod os_store {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const TOOL: &str = "/usr/bin/security";
+    /// `security -i` reads lines of 4096 bytes and would take the rest of a longer one for the next command.
+    const MAX_LINE: usize = 4000;
+
+    pub fn get(service: &str, account: &str) -> Option<String> {
+        let o = Command::new(TOOL).args(["find-generic-password", "-s", service, "-a", account, "-w"]).stdin(Stdio::null()).output().ok()?;
+        let v = String::from_utf8(o.stdout).ok().filter(|_| o.status.success())?;
+        Some(v.strip_suffix('\n').unwrap_or(&v).to_string())
+    }
+
+    pub fn set(service: &str, account: &str, v: &str) -> Result<(), String> {
+        let line = add_command(service, account, v)?;
+        // never `-U`: an update keeps the entry's list of trusted programs, and one made by an older build of ours would
+        // ask for the keychain password at every read
+        del(service, account);
+        if run(&line)? { Ok(()) } else { Err("the macOS keychain refused to store it (is the login keychain unlocked?)".into()) }
+    }
+
+    pub fn del(service: &str, account: &str) {
+        let _ = Command::new(TOOL).args(["delete-generic-password", "-s", service, "-a", account]).stdin(Stdio::null()).output();
+    }
+
+    /// The command goes to stdin, so the secret is never in argv. The tool's own messages may quote it: never shown.
+    fn run(line: &str) -> Result<bool, String> {
+        let err = |e: std::io::Error| format!("{TOOL}: {e}");
+        let mut c = Command::new(TOOL).arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?;
+        c.stdin.take().expect("piped").write_all(line.as_bytes()).map_err(err)?;
+        Ok(c.wait().map_err(err)?.success())
+    }
+
+    pub(super) fn add_command(service: &str, account: &str, v: &str) -> Result<String, String> {
+        // a line break would start another command; other non-ASCII text is read back as hex
+        if account.chars().any(char::is_control) || !v.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+            return Err("the secret or the Connection name has characters the macOS keychain tool cannot store".into());
+        }
+        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let line = format!("add-generic-password -s {} -a {} -w {}\n", q(service), q(account), q(v));
+        if line.len() > MAX_LINE { Err("too long for the macOS keychain; set secrets = \"file\" in config.toml".into()) } else { Ok(line) }
+    }
+}
+
 const KEYRING_SERVICE: &str = "redmine-tui";
 /// Service name before the rename; read as a fallback so stored secrets survive.
 const LEGACY_KEYRING_SERVICE: &str = "herdr-redmine";
 pub fn secret_get(conn: &str, kind: &str) -> Option<String> {
+    let account = format!("{conn}:{kind}");
     if let Some(p) = store_path() {
-        return file_load(&p).get(&format!("{conn}:{kind}")).cloned();
+        return file_load(&p).get(&account).cloned();
     }
-    if let Some(v) = entry(conn, kind).ok().and_then(|e| e.get_password().ok()) {
-        return Some(v);
-    }
-    keyring::Entry::new(LEGACY_KEYRING_SERVICE, &format!("{conn}:{kind}")).ok()?.get_password().ok()
+    os_store::get(KEYRING_SERVICE, &account).or_else(|| os_store::get(LEGACY_KEYRING_SERVICE, &account))
 }
 pub fn secret_set(conn: &str, kind: &str, v: &str) -> Result<(), String> {
+    let account = format!("{conn}:{kind}");
     if let Some(p) = store_path() {
         let mut m = file_load(&p);
-        m.insert(format!("{conn}:{kind}"), v.to_string());
+        m.insert(account, v.to_string());
         return file_save(&p, &m);
     }
-    entry(conn, kind)?.set_password(v).map_err(|e| e.to_string())
+    os_store::set(KEYRING_SERVICE, &account, v)
 }
 pub fn secret_del(conn: &str, kind: &str) {
+    let account = format!("{conn}:{kind}");
     if let Some(p) = store_path() {
         let mut m = file_load(&p);
-        if m.remove(&format!("{conn}:{kind}")).is_some() {
+        if m.remove(&account).is_some() {
             let _ = file_save(&p, &m);
         }
         return;
     }
-    if let Ok(e) = entry(conn, kind) {
-        let _ = e.delete_credential();
-    }
-    if let Ok(e) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, &format!("{conn}:{kind}")) {
-        let _ = e.delete_credential();
-    }
+    os_store::del(KEYRING_SERVICE, &account);
+    os_store::del(LEGACY_KEYRING_SERVICE, &account);
 }
 
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+pub const DEFAULT_PORT: u16 = 53682;
 pub const OOB_REDIRECT: &str = "urn:ietf:wg:oauth:2.0:oob";
 
 pub fn redirect_uri(c: &Conn) -> String {
     if c.oob {
         return OOB_REDIRECT.into();
     }
-    format!("http://127.0.0.1:{}/callback", if c.port == 0 { 53682 } else { c.port })
+    format!("http://127.0.0.1:{}/callback", if c.port == 0 { DEFAULT_PORT } else { c.port })
 }
 
 #[cfg(test)]
@@ -252,6 +352,16 @@ mod tests {
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |n| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_keychain_command_quotes_its_values_and_never_becomes_two() {
+        use super::os_store::add_command;
+        assert_eq!(add_command("s", "my \"c\":k", "a\\b\"c").unwrap(), "add-generic-password -s \"s\" -a \"my \\\"c\\\":k\" -w \"a\\\\b\\\"c\"\n");
+        for (account, v) in [("a\nb", "v"), ("a", "v\ndelete-keychain"), ("a", "пароль"), ("a", &"x".repeat(4000))] {
+            assert!(add_command("s", account, v).is_err());
+        }
     }
 
     #[test]

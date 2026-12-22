@@ -48,8 +48,8 @@ footer = squeeze(r[-1])
 for k in (b"3", b"a", b"g"): os.write(fd, k); pump(0.6)
 agent_ui = any(w in "\n".join(rows()) for w in ("Work with agent", "Agent sessions in workspace", "No agent sessions", "No issue↔agent"))
 os.write(fd, b"\x1b"); pump(0.6)  # closes the agent picker inside Herdr
-os.write(fd, b"?"); pump(0.8)
-help_agents = "AGENTS" in "\n".join(rows())
+os.write(fd, b"?"); pump(0.8); os.write(fd, b"/work with"); pump(0.6)
+help_agents = "work with agent" in "\n".join(rows())
 os.kill(pid, signal.SIGKILL)
 open(dest, "w").write("\n".join([
     "list shown: " + ("yes" if listed else "no"),

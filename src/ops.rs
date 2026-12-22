@@ -132,6 +132,27 @@ pub struct RoleChange {
     pub remove: Vec<String>,
 }
 
+/// How an OAuth login is to run; `scopes` is a list, or `auto` to drop a remembered one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoginOpts {
+    pub no_browser: bool,
+    pub oob: bool,
+    pub scopes: Option<String>,
+    pub app_page: bool,
+}
+
+/// `connection add`: an OAuth Connection to save. Never carries the client secret.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NewConnection {
+    pub name: String,
+    pub url: String,
+    pub client_id: String,
+    pub secret_stdin: bool,
+    pub port: u16,
+    pub no_login: bool,
+    pub login: LoginOpts,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
@@ -182,9 +203,8 @@ pub enum Request {
         name: String,
     },
     AuthStatus,
-    AuthLogin {
-        no_browser: bool,
-    },
+    ConnectionAdd(NewConnection),
+    AuthLogin(LoginOpts),
     AuthLogout,
     UserMe,
     IssueDelete {
@@ -414,7 +434,8 @@ impl Request {
                 | Request::ConnectionCurrent
                 | Request::ConnectionUse { .. }
                 | Request::AuthStatus
-                | Request::AuthLogin { .. }
+                | Request::ConnectionAdd(_)
+                | Request::AuthLogin(_)
                 | Request::AuthLogout
                 | Request::UserMe
                 | Request::IssueDelete { .. }
@@ -503,7 +524,8 @@ impl Request {
             Request::ConnectionCurrent => "connection.current",
             Request::ConnectionUse { .. } => "connection.use",
             Request::AuthStatus => "auth.status",
-            Request::AuthLogin { .. } => "auth.login",
+            Request::ConnectionAdd(_) => "connection.add",
+            Request::AuthLogin(_) => "auth.login",
             Request::AuthLogout => "auth.logout",
             Request::UserMe => "user.me",
             Request::IssueDelete { .. } => "issue.delete",
@@ -645,6 +667,13 @@ pub const REGISTRY: &[Spec] = &[
         name: "connection.use",
         resource: "connection",
         summary: "Make a Connection the default",
+        permission: "connections.use",
+        destructive: false,
+    },
+    Spec {
+        name: "connection.add",
+        resource: "connection",
+        summary: "Save a new OAuth Connection and log in",
         permission: "connections.use",
         destructive: false,
     },

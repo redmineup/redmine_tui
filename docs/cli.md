@@ -24,17 +24,24 @@ No keyring and no TUI needed ([ADR-0015](./adr/0015-credentials-from-the-environ
 | `REDMINE_OAUTH_CLIENT_SECRET_<NAME>` | OAuth client secret (optional: omit it for a non-confidential app) |
 | `REDMINE_OAUTH_TOKENS_<NAME>` | OAuth tokens: the stored JSON `{"access":..,"refresh":..,"expires_at":..}` or a bare access token |
 | `REDMINE_URL` (+ `REDMINE_API_KEY`, or `REDMINE_OAUTH_CLIENT_ID` + the two OAuth variables without suffix) | env-only Connection named `env`, no config file; the default while `REDMINE_URL` is set. `REDMINE_ALLOW_HTTP=1` for a plain-http loopback Server |
+| `REDMINE_OAUTH_SCOPES` | fixed scope list of the env-only Connection (unset: automatic) |
 | `REDMINE_TUI_SECRET_FILE` | path of a 0600 JSON file used instead of the OS keyring for stored secrets (headless hosts, test stands) |
 
 ```sh
 REDMINE_URL=https://redmine.example.com REDMINE_API_KEY=... redmine_tui issue list
 export REDMINE_OAUTH_CLIENT_SECRET_WORK=...                          # never on a command line
 redmine_tui --profile operator --connection work auth login --no-browser   # prints "Authorize at: <url>" on stderr; open it, approve; the loopback port receives the redirect
+printf '%s\n' "$SECRET" | redmine_tui --profile operator connection add work --url https://redmine.example.com --client-id UID --secret-stdin   # save and log in
+redmine_tui --profile operator --connection work auth login --oob                    # paste the code Redmine shows; the application needs the redirect URI urn:ietf:wg:oauth:2.0:oob
+redmine_tui --profile operator --connection work auth login --app-page               # administrators: press Authorize on the application page
+redmine_tui --profile operator --connection work auth login --scopes "view_issues log_time"   # a fixed list, remembered; `--scopes auto` drops it
 redmine_tui --connection work auth status                          # source, expiry, refreshable; never a value
 redmine_tui --profile operator --connection work auth logout       # deletes the stored tokens (not revoked on the Server)
 ```
 
 `auth login` and `auth logout` need the `operator` profile (`connections.use`, like `--store-secret`), checked before anything is contacted; `auth status` works under `readonly`. A 401 or an expiring access token refreshes headless; new tokens are saved where the old ones came from (the store). Tokens supplied by `REDMINE_OAUTH_TOKENS_<NAME>` are refreshed in memory only and a note on stderr says to update the variable. Redmine older than 6.1 has no OAuth: `auth login` answers `oauth_unsupported` (exit 10); use an API key. Not verified against a real Redmine 6.1, only the mock.
+
+Scopes need not be named ([ADR-0017](./adr/0017-oauth-scopes-are-found-out-at-login.md)). A Server that narrows the request itself (it publishes `/.well-known/oauth-authorization-server` with its own authorization endpoint) grants what the application has, except `admin`. Any other Redmine does not tell: `auth login` answers `scopes_unknown` (exit 10), and you use `--app-page` or `--scopes`. The granted scopes are in the login result and in `auth status` (`credentials.scopes`). After the application got new scopes, log in again.
 
 Every command takes `--connection NAME`; without it the active Connection is used (`connection use NAME` changes it and needs the `operator` profile). Connections never share issues, caches or credentials: issue #5 on two Servers is two different issues.
 
@@ -66,6 +73,19 @@ redmine_tui issue relation add 45997 --target 46001 --type blocks
 redmine_tui --dry-run issue update 45997 --subject "New"   # preview only, not a guarantee
 redmine_tui --profile operator issue delete 45997
 ```
+
+### Custom fields
+
+A custom field is addressed by its numeric id, never by name.
+
+* **Find the id.** `issue get ID --section custom_fields` lists `{id, name, value}` of the fields that have a value on that issue (empty ones are left out to save tokens, so the id of a field that is still empty is not there: take it from another issue that has it, or ask an administrator, who can run `field list`; for a non-administrator this is the only read: `field list` reads `/custom_fields.json`, which only administrators may). Only fields that the issue's tracker and project use, and that your role may see, are there.
+* **Set.** `--cf ID=VALUE` on `issue create` and `issue update`, repeatable (`--custom-field` is an alias): `issue update 45997 --cf 98=https://example.com/pr/1 --cf 12=High`. Nothing else is touched.
+* **Several values** (a multi-value list or key/value field): repeat the same id, `--cf 7=a --cf 7=b`. Values are compared as sets when `verified` is decided.
+* **Clear.** An empty value: `--cf 98=`.
+* **Value forms.** Text as is; dates `YYYY-MM-DD`; booleans `1` or `0`; a list field takes the stored value (the id for user, version and similar fields, the exact text for a plain list). A value the field refuses (a URL format, a list value that is not allowed) is `rejected_by_server` with the Server's reason, and nothing else in the same call is saved.
+* **A note in the same call.** `issue note add` takes no `--cf`. To change a field and leave a note, run `issue update ... --cf` and then `issue note add`: they are two journals.
+* **Filter.** `issue list --cf ID=VALUE` needs administrator rights (see Reading).
+* **Plugin data** (story points, sprint, tags, checklists) is not a custom field and is not in `issue get`: use the extension's own commands (`ext list`).
 
 Read `verified` in the result. On exit 9 the write may or may not have happened: `issue get` it before trying again.
 
