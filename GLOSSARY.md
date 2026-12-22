@@ -23,7 +23,7 @@ The confidential application an administrator registers on the Server, giving th
 _Avoid_: OAuth client, app
 
 **Scope**:
-A Redmine permission name that an OAuth application may use on the user's behalf; the user's own permissions still apply on top.
+A Redmine permission name that an OAuth application may use on the user's behalf; the user's own permissions still apply on top. **Granted scopes** are those the Server gave at Login.
 _Avoid_: role, access level
 
 **Credential**:

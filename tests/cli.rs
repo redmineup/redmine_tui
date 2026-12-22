@@ -3990,27 +3990,25 @@ impl OStand {
     }
     /// `auth login --no-browser`, with the browser step scripted: open the printed URL, follow the Server's redirect to the loopback.
     fn login(&self, extra_env: &[(&str, &str)]) -> Out {
+        self.login_with(&["auth", "login"], extra_env, "")
+    }
+    fn login_with(&self, args: &[&str], extra_env: &[(&str, &str)], stdin: &str) -> Out {
         let sv = self.secret_var();
         let mut child = Command::new(BIN)
-            .args([
-                "--profile",
-                "operator",
-                "auth",
-                "login",
-                "--no-browser",
-                "--format",
-                "json",
-            ])
+            .args(["--profile", "operator", "--format", "json"])
+            .args(args)
+            .arg("--no-browser")
             .env_remove("REDMINE_TUI_PROFILE")
             .env(&sv, CLIENT_SECRET)
             .envs(extra_env.iter().copied())
             .env("REDMINE_TUI_CONFIG_DIR", &self.s.dir)
             .env("REDMINE_TUI_SECRET_FILE", self.s.dir.join("secrets.json"))
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), stdin.as_bytes()).unwrap();
         let mut err = BufReader::new(child.stderr.take().unwrap());
         let mut seen = String::new();
         let mut line = String::new();
@@ -4033,10 +4031,13 @@ impl OStand {
             if let Some(loc) = r.header("Location") {
                 // the browser follows the redirect to the loopback listener (retry while it binds)
                 for _ in 0..50 {
-                    if ureq::get(loc).call().is_ok() {
-                        break;
+                    match ureq::get(loc).call() {
+                        Ok(r) | Err(ureq::Error::Status(_, r)) => {
+                            seen += &format!("browser page: {}\n", r.into_string().unwrap());
+                            break;
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             }
         }
@@ -4081,6 +4082,7 @@ fn p23_login_runs_headless_stores_tokens_in_the_keyring_and_status_shows_the_sta
     );
     let l = o.login(&[]);
     assert_eq!(l.code, 0, "{} / {}", l.stdout, l.stderr);
+    assert!(l.stderr.contains("redmine_tui: logged in"), "{}", l.stderr);
     assert!(
         l.stderr.contains("Authorize at: http://127.0.0.1:"),
         "the URL is printed for a headless user: {}",
@@ -4530,4 +4532,318 @@ fn keychain_round_trip() {
         .output();
     assert_eq!(v["data"]["authenticated"], true);
     assert_eq!(v["data"]["credentials"]["source"], "keyring");
+}
+
+// ---- OAuth scopes found out at login, `connection add` ----
+
+impl OStand {
+    /// The saved Connection without a scope list: the automatic choice.
+    fn auto(mock_env: &[(&str, &str)]) -> OStand {
+        let o = OStand::new(mock_env);
+        let f = o.s.dir.join("config.toml");
+        let t = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, t.replace("scopes = \"view_issues\"\n", "")).unwrap();
+        o
+    }
+    fn config(&self) -> String {
+        std::fs::read_to_string(self.s.dir.join("config.toml")).unwrap()
+    }
+}
+
+#[test]
+fn oauth_a_narrowing_server_grants_what_the_application_has_and_admin_is_not_asked_for() {
+    let o = OStand::auto(&[
+        ("MOCK_OAUTH_METADATA", "1"),
+        ("MOCK_APP_SCOPES", "view_issues log_time view_deals admin"),
+    ]);
+    let l = o.login(&[]);
+    assert_eq!(l.code, 0, "{} / {}", l.stdout, l.stderr);
+    let mut got: Vec<String> = serde_json::from_value(l.json()["data"]["scopes"].clone()).unwrap();
+    got.sort();
+    assert_eq!(got, ["log_time", "view_deals", "view_issues"]);
+    let asked = o.s.mock().get("/__oauth")["asked"].to_string();
+    assert!(
+        asked.contains("edit_issues") && !asked.contains("admin"),
+        "{asked}"
+    );
+    // kept through a refresh and shown by status
+    o.control("/__oauth/expire");
+    assert_eq!(o.run(&["user", "me"], &[]).code, 0);
+    let st = o.run(&["auth", "status", "--format", "json"], &[]);
+    assert_eq!(
+        st.json()["data"]["credentials"]["scopes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3,
+        "{}",
+        st.stdout
+    );
+}
+
+#[test]
+fn oauth_plain_redmine_asks_for_a_choice_and_remembers_a_list_that_worked() {
+    let o = OStand::auto(&[("MOCK_APP_SCOPES", "view_issues log_time")]);
+    let l = o.login(&[]);
+    l.assert_error(10, "scopes_unknown");
+    assert!(l.stderr.contains("--app-page") && l.stderr.contains("--scopes"));
+    o.login_with(&["auth", "login", "--scopes", "View!"], &[], "")
+        .assert_error(2, "invalid_scopes");
+    assert!(o.grants().is_empty());
+    let l = o.login_with(
+        &["auth", "login", "--scopes", "view_issues,log_time"],
+        &[],
+        "",
+    );
+    assert_eq!(l.code, 0, "{} / {}", l.stdout, l.stderr);
+    assert!(o.config().contains("scopes = \"log_time view_issues\""));
+    // `auto` forgets the list even though this Server then asks for a choice again
+    o.login_with(&["auth", "login", "--scopes", "auto"], &[], "")
+        .assert_error(10, "scopes_unknown");
+    assert!(!o.config().contains("log_time"));
+}
+
+#[test]
+fn oauth_the_application_page_link_grants_its_scopes_and_admin_is_pointed_out() {
+    let o = OStand::auto(&[("MOCK_APP_SCOPES", "view_issues admin")]);
+    let url = format!("http://127.0.0.1:{}", o.s.mock().port);
+    let port = o.port;
+    // the administrator presses Authorize: the link carries every scope of the application, no state, no PKCE
+    let press = std::thread::spawn(move || {
+        let q = format!(
+            "{url}/oauth/authorize?client_id=cid&response_type=code&redirect_uri=http://127.0.0.1:{port}/callback&scope=view_issues+admin"
+        );
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let loc = agent
+            .get(&q)
+            .call()
+            .unwrap()
+            .header("Location")
+            .unwrap()
+            .to_string();
+        (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            ureq::get(&loc).call().is_ok()
+        })
+    });
+    let l = o.login_with(&["auth", "login", "--app-page"], &[], "");
+    assert!(press.join().unwrap());
+    assert_eq!(l.code, 0, "{} / {}", l.stdout, l.stderr);
+    assert_eq!(
+        l.json()["data"]["scopes"],
+        serde_json::json!(["view_issues", "admin"])
+    );
+    assert!(
+        l.stderr.contains("full administrator rights"),
+        "{}",
+        l.stderr
+    );
+    assert!(
+        !o.config().contains("passive = true"),
+        "the choice is for one login"
+    );
+}
+
+#[test]
+fn oauth_scopes_from_the_environment_stay_fixed_even_if_they_equal_the_old_default() {
+    let o = OStand::auto(&[
+        ("MOCK_OAUTH_METADATA", "1"),
+        (
+            "MOCK_APP_SCOPES",
+            "view_issues edit_issues add_issue_notes log_time",
+        ),
+    ]);
+    let url = format!("http://127.0.0.1:{}", o.s.mock().port);
+    let port = o.port.to_string();
+    let l = o.login(&[
+        ("REDMINE_URL", &url),
+        ("REDMINE_ALLOW_HTTP", "1"),
+        ("REDMINE_OAUTH_CLIENT_ID", "cid"),
+        ("REDMINE_OAUTH_CLIENT_SECRET", CLIENT_SECRET),
+        ("REDMINE_OAUTH_PORT", &port),
+        (
+            "REDMINE_OAUTH_SCOPES",
+            "view_issues edit_issues add_issue_notes",
+        ),
+    ]);
+    assert_eq!(l.code, 0, "{} / {}", l.stdout, l.stderr);
+    assert_eq!(l.json()["data"]["scopes"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn oauth_connection_add_never_overwrites_a_broken_config_and_survives_a_failed_login() {
+    let o = OStand::new(&[]);
+    let url = format!("http://127.0.0.1:{}", o.s.mock().port);
+    let add = [
+        "connection",
+        "add",
+        "fresh",
+        "--url",
+        &url,
+        "--client-id",
+        "cid",
+    ];
+    let good = o.config();
+    std::fs::write(o.s.dir.join("config.toml"), format!("{good}\nbroken = ")).unwrap();
+    o.login_with(&add, &[], "")
+        .assert_error(1, "config_write_failed");
+    assert!(o.config().starts_with(&good));
+    std::fs::write(o.s.dir.join("config.toml"), &good).unwrap();
+    // this Server does not tell the scopes: not logged in, but saved next to the old Connection
+    let l = o.login_with(&add, &[], "");
+    l.assert_error(10, "scopes_unknown");
+    assert!(l.stderr.contains("was saved"), "{}", l.stderr);
+    assert!(o.config().contains("\"fresh\"") && o.config().contains(&o.s.conns[0]));
+}
+
+#[test]
+fn oauth_connection_add_saves_the_secret_from_stdin_and_logs_in() {
+    let o = OStand::new(&[("MOCK_OAUTH_METADATA", "1")]);
+    let url = format!("http://127.0.0.1:{}", o.s.mock().port);
+    let port = o.port.to_string();
+    let add = [
+        "connection",
+        "add",
+        "fresh",
+        "--url",
+        &url,
+        "--client-id",
+        "cid",
+        "--port",
+        &port,
+        "--secret-stdin",
+    ];
+    let denied = o.run(&add, &[]);
+    denied.assert_error(4, "policy_denied");
+    let l = o.login_with(&add, &[], "cs3cret\n");
+    assert_eq!(l.code, 0, "{} / {}", l.stdout, l.stderr);
+    let d = &l.json()["data"];
+    assert_eq!(d["saved"], true);
+    assert_eq!(d["logged_in"], true);
+    assert_eq!(d["active"], false, "the default Connection is left alone");
+    o.no_secret_in(&l);
+    assert!(!o.config().contains(CLIENT_SECRET));
+    let me = o.run(
+        &["--connection", "fresh", "user", "me", "--format", "json"],
+        &[],
+    );
+    assert_eq!(me.json()["data"]["login"], "mock", "{}", me.stderr);
+    // the name is taken now, and plain http is for localhost only
+    o.login_with(&add, &[], "cs3cret\n")
+        .assert_error(2, "invalid_connection");
+    o.login_with(
+        &[
+            "connection",
+            "add",
+            "x",
+            "--url",
+            "http://example.com",
+            "--client-id",
+            "c",
+        ],
+        &[],
+        "",
+    )
+    .assert_error(2, "invalid_connection");
+}
+
+#[test]
+fn oauth_a_missing_or_wrong_client_secret_is_named_as_such() {
+    let o = OStand::new(&[]);
+    let v = o.secret_var();
+    for bad in ["", "wr0ng-s3cret"] {
+        let l = o.login(&[(&v, bad)]);
+        assert_eq!(l.code, 3, "{}", l.stderr);
+        assert!(l.stderr.contains("--store-secret"), "{}", l.stderr);
+        assert!(l.stderr.contains("non-confidential"), "{}", l.stderr);
+        assert!(
+            l.stderr
+                .contains("browser page: <html><body><h3>redmine_tui: login failed"),
+            "{}",
+            l.stderr
+        );
+        assert!(!l.stderr.contains("wr0ng-s3cret"));
+    }
+}
+
+#[test]
+fn oauth_a_non_confidential_application_logs_in_with_a_pasted_code_and_no_secret() {
+    let o = OStand::new(&[("MOCK_PUBLIC_CLIENT", "1")]);
+    let mut child = Command::new(BIN)
+        .args(["--profile", "operator", "--format", "json"])
+        .args(["auth", "login", "--oob", "--no-browser"])
+        .env_remove("REDMINE_TUI_PROFILE")
+        .env("REDMINE_TUI_CONFIG_DIR", &o.s.dir)
+        .env("REDMINE_TUI_SECRET_FILE", o.s.dir.join("secrets.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.starts_with("Authorize at: ") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "no URL printed");
+    }
+    let url = line.trim().trim_start_matches("Authorize at: ");
+    let page: Value = ureq::get(url).call().unwrap().into_json().unwrap();
+    let code = page["code"].as_str().unwrap();
+    std::io::Write::write_all(
+        &mut child.stdin.take().unwrap(),
+        format!("{code}\n").as_bytes(),
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(o.keyring("tokens").is_some());
+    assert!(!o.config().contains("oob = true"), "used once");
+}
+
+#[test]
+fn secrets_file_setting_keeps_them_next_to_the_config_readable_by_the_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Stand::unstored(&[("k3y", "")]);
+    let f = s.dir.join("config.toml");
+    let t = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, format!("secrets = \"file\"\n{t}")).unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut c = Command::new(BIN)
+            .args(args)
+            .env("REDMINE_TUI_CONFIG_DIR", &s.dir)
+            .env_remove("REDMINE_TUI_SECRET_FILE")
+            .env_remove("REDMINE_TUI_PROFILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        c.wait_with_output().unwrap()
+    };
+    assert!(
+        run(&["--store-secret", &s.conns[0], "api_key"], "k3y")
+            .status
+            .success()
+    );
+    let mode = std::fs::metadata(s.dir.join("secrets.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let me = run(&["user", "me", "--format", "json"], "");
+    assert!(String::from_utf8_lossy(&me.stdout).contains("\"mock\""));
+    // the setting survives a save of the config
+    assert!(
+        run(
+            &["--profile", "operator", "connection", "use", &s.conns[0]],
+            ""
+        )
+        .status
+        .success()
+    );
+    assert!(
+        std::fs::read_to_string(&f)
+            .unwrap()
+            .contains("secrets = \"file\"")
+    );
 }

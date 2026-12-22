@@ -711,16 +711,63 @@ impl IssueListArgs {
 enum ConnOp {
     List,
     Current,
-    Use { name: String },
+    Use {
+        name: String,
+    },
+    /// Save a new OAuth Connection and log in (Redmine 6.1+); the client secret comes from stdin or a variable, never argv
+    Add {
+        name: String,
+        /// Address of the Redmine, e.g. https://redmine.example.com
+        #[arg(long)]
+        url: String,
+        /// The application's UID (Administration -> Applications)
+        #[arg(long)]
+        client_id: String,
+        /// Read the client secret from the first line of stdin and store it (omit for a non-confidential application)
+        #[arg(long)]
+        secret_stdin: bool,
+        /// Loopback port of the redirect (default 53682)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Only save the Connection; log in later with `auth login`
+        #[arg(long)]
+        no_login: bool,
+        #[command(flatten)]
+        login: LoginArgs,
+    },
+}
+#[derive(clap::Args, Debug, Clone)]
+struct LoginArgs {
+    /// Do not try to open a browser (headless host); open the printed URL anywhere that can reach this machine's loopback port
+    #[arg(long)]
+    no_browser: bool,
+    /// Paste the code Redmine shows instead of waiting for a redirect; the application needs the redirect URI urn:ietf:wg:oauth:2.0:oob (`connection add` remembers it)
+    #[arg(long)]
+    oob: bool,
+    /// Ask for exactly these scopes (separated by spaces) and remember them; `auto` returns to the automatic choice
+    #[arg(long)]
+    scopes: Option<String>,
+    /// Log in from the application page (administrators): press Authorize there; it grants every scope of the application
+    #[arg(long, conflicts_with = "scopes")]
+    app_page: bool,
+}
+impl LoginArgs {
+    fn opts(&self) -> crate::ops::LoginOpts {
+        crate::ops::LoginOpts {
+            no_browser: self.no_browser,
+            oob: self.oob,
+            scopes: self.scopes.clone(),
+            app_page: self.app_page,
+        }
+    }
 }
 #[derive(Subcommand, Debug)]
 enum AuthOp {
     Status,
     /// OAuth login without the TUI: prints the authorization URL, waits for the redirect on the loopback port
     Login {
-        /// Do not try to open a browser (headless host); open the printed URL anywhere that can reach this machine's loopback port
-        #[arg(long)]
-        no_browser: bool,
+        #[command(flatten)]
+        login: LoginArgs,
     },
     /// Remove the stored OAuth tokens (the client secret stays)
     Logout,
@@ -1174,12 +1221,30 @@ pub fn route(args: &[String]) -> Route {
                 Cmd::Connection {
                     op: ConnOp::Use { name },
                 } => Request::ConnectionUse { name: name.clone() },
+                Cmd::Connection {
+                    op:
+                        ConnOp::Add {
+                            name,
+                            url,
+                            client_id,
+                            secret_stdin,
+                            port,
+                            no_login,
+                            login,
+                        },
+                } => Request::ConnectionAdd(crate::ops::NewConnection {
+                    name: name.clone(),
+                    url: url.clone(),
+                    client_id: client_id.clone(),
+                    secret_stdin: *secret_stdin,
+                    port: port.unwrap_or(0),
+                    no_login: *no_login,
+                    login: login.opts(),
+                }),
                 Cmd::Auth { op: AuthOp::Status } => Request::AuthStatus,
                 Cmd::Auth {
-                    op: AuthOp::Login { no_browser },
-                } => Request::AuthLogin {
-                    no_browser: *no_browser,
-                },
+                    op: AuthOp::Login { login },
+                } => Request::AuthLogin(login.opts()),
                 Cmd::Auth { op: AuthOp::Logout } => Request::AuthLogout,
                 Cmd::User { op: UserOp::Me } => Request::UserMe,
                 Cmd::Project {

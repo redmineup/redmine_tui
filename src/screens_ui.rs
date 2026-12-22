@@ -3,6 +3,7 @@
 //! letter.
 use crate::app::{App, Hit, ScreenState};
 use crate::screens::{Board, Data, Series};
+use crate::theme::*;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -14,17 +15,10 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 const MIN_COL: u16 = 18;
-const PALETTE: [Color; 6] = [
-    Color::Cyan,
-    Color::Yellow,
-    Color::Green,
-    Color::Magenta,
-    Color::LightRed,
-    Color::LightBlue,
-];
+const PALETTE: [Color; 6] = [ACCENT, YELLOW, GREEN, MAUVE, RED, TEAL];
 
 fn dim() -> Style {
-    Style::default().fg(Color::DarkGray)
+    Style::default().fg(MUTED)
 }
 
 fn hit(app: &App, r: Rect, h: Hit) {
@@ -34,15 +28,15 @@ fn hit(app: &App, r: Rect, h: Hit) {
 /// The nine Board colors; an unknown name is drawn as no color.
 pub fn color(name: &str) -> Option<Color> {
     Some(match name {
-        "green" => Color::Green,
-        "blue" => Color::Blue,
-        "turquoise" => Color::Cyan,
-        "lightgreen" => Color::LightGreen,
-        "yellow" => Color::Yellow,
-        "orange" => Color::Rgb(255, 140, 0),
-        "red" => Color::Red,
-        "purple" => Color::Magenta,
-        "gray" => Color::Gray,
+        "green" => GREEN,
+        "blue" => ACCENT,
+        "turquoise" => TEAL,
+        "lightgreen" => Color::Rgb(208, 242, 205),
+        "yellow" => YELLOW,
+        "orange" => PEACH,
+        "red" => RED,
+        "purple" => MAUVE,
+        "gray" => SUBTEXT,
         _ => return None,
     })
 }
@@ -91,7 +85,7 @@ pub fn draw(f: &mut Frame, a: Rect, app: &App) {
             let t = format!("{e}\n\nr retry · Esc back");
             f.render_widget(
                 Paragraph::new(t)
-                    .style(Style::default().fg(Color::Red))
+                    .style(Style::default().fg(RED))
                     .wrap(Wrap { trim: true }),
                 body,
             );
@@ -103,7 +97,7 @@ pub fn draw(f: &mut Frame, a: Rect, app: &App) {
                     "⏳ Loading {}… {secs}s   Esc cancels",
                     s.decl.title
                 ))
-                .style(Style::default().fg(Color::Yellow)),
+                .style(Style::default().fg(YELLOW)),
                 body,
             );
         }
@@ -141,7 +135,10 @@ fn header(f: &mut Frame, a: Rect, app: &App, s: &ScreenState) {
             Hit::ScreenTab(i),
         );
         let st = if i == s.idx {
-            Style::default().add_modifier(Modifier::REVERSED)
+            Style::default()
+                .fg(PANEL)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
         } else {
             dim()
         };
@@ -180,7 +177,7 @@ fn board(f: &mut Frame, a: Rect, app: &App, s: &ScreenState, b: &Board) {
         let col = &b.columns[ci];
         let on = ci == s.col;
         let bs = if on {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(ACCENT)
         } else {
             dim()
         };
@@ -235,18 +232,23 @@ fn board(f: &mut Frame, a: Rect, app: &App, s: &ScreenState, b: &Board) {
                 .unwrap_or_default();
             let head = format!("#{} ", item.id);
             let room = (inner.width as usize).saturating_sub(2 + head.width() + badge.width());
+            let meta = if selected {
+                Style::default().fg(TEXT)
+            } else {
+                dim()
+            };
             let line1 = Line::from(vec![
                 mark.clone(),
-                Span::styled(head, Style::default().fg(Color::Yellow)),
+                Span::styled(head, Style::default().fg(ACCENT)),
                 Span::raw(fit(&item.title, room)),
-                Span::styled(badge, Style::default().fg(Color::Cyan)),
+                Span::styled(badge, Style::default().fg(MAUVE)),
             ]);
             let line2 = Line::from(vec![
                 mark,
-                Span::styled(item.meta.clone().unwrap_or_default(), dim()),
+                Span::styled(item.meta.clone().unwrap_or_default(), meta),
             ]);
             let st = if selected {
-                Style::default().add_modifier(Modifier::REVERSED)
+                Style::default().bg(CURSOR)
             } else {
                 Style::default()
             };
@@ -329,6 +331,7 @@ pub fn chart(f: &mut Frame, a: Rect, c: &Series) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
+                    .border_style(dim())
                     .title(title)
                     .title_bottom(legend),
             )
@@ -378,6 +381,7 @@ pub fn chart(f: &mut Frame, a: Rect, c: &Series) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_style(dim())
                 .title(title)
                 .title_bottom(legend(c)),
         )

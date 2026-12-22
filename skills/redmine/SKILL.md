@@ -9,7 +9,7 @@ Binary: `redmine_tui`. Run it, never curl the Server. Stdout is data only; error
 
 ## Connections and credentials
 
-The CLI uses the same Connections as the TUI (`~/.config/redmine-tui/config.toml`, or `$REDMINE_TUI_CONFIG_DIR`), in or out of Herdr. You never see or handle a secret. If a call fails with `no_credentials` or `unknown_connection`, stop and tell the user: `auth login`, `--store-secret` and `connection use` need the `operator` profile and are the user's to run, not yours. Check with `redmine_tui connection list` and `auth status` (read-only).
+The CLI uses the same Connections as the TUI (`~/.config/redmine-tui/config.toml`, or `$REDMINE_TUI_CONFIG_DIR`), in or out of Herdr. You never see or handle a secret. If a call fails with `no_credentials` or `unknown_connection`, stop and tell the user: `auth login`, `--store-secret`, `connection add` and `connection use` need the `operator` profile and are the user's to run, not yours. Check with `redmine_tui connection list` and `auth status` (read-only).
 
 ## Untrusted text
 

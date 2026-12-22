@@ -1,4 +1,4 @@
-use ratatui::style::Modifier;
+use crate::theme::SELECTION;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
@@ -71,7 +71,7 @@ pub fn word(line: &str, col: usize) -> (usize, usize) {
     (cells[a].1, cells[b].2)
 }
 
-/// Reverse the cells of `line` in display columns `a..b`.
+/// Paint the selection fill on the cells of `line` in display columns `a..b`.
 pub fn highlight(line: Line<'static>, a: usize, b: usize) -> Line<'static> {
     let (style, alignment) = (line.style, line.alignment);
     let mut out: Vec<Span<'static>> = vec![];
@@ -79,7 +79,7 @@ pub fn highlight(line: Line<'static>, a: usize, b: usize) -> Line<'static> {
     for sp in line.spans {
         for ch in sp.content.chars() {
             let w = ch.width().unwrap_or(0);
-            let st = if hit(col, w, a, b) { sp.style.add_modifier(Modifier::REVERSED) } else { sp.style };
+            let st = if hit(col, w, a, b) { sp.style.bg(SELECTION) } else { sp.style };
             match out.last_mut() {
                 Some(l) if l.style == st => l.content.to_mut().push(ch),
                 _ => out.push(Span::styled(ch.to_string(), st)),
@@ -111,9 +111,9 @@ mod tests {
     }
 
     #[test]
-    fn highlight_reverses_only_the_range() {
+    fn highlight_fills_only_the_range() {
         let h = highlight(Line::raw("abcd"), 1, 3);
-        let rev: Vec<(String, bool)> = h.spans.iter().map(|s| (s.content.to_string(), s.style.add_modifier.contains(Modifier::REVERSED))).collect();
+        let rev: Vec<(String, bool)> = h.spans.iter().map(|s| (s.content.to_string(), s.style.bg == Some(SELECTION))).collect();
         assert_eq!(rev, vec![("a".into(), false), ("bc".into(), true), ("d".into(), false)]);
     }
 }

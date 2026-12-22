@@ -2,7 +2,7 @@
 //! maps transport failures to stable error codes. Adapters call `run_paged`; no printing here.
 use crate::auth;
 use crate::cfg::{self, Cfg, Conn};
-use crate::ops::{self, Error, Request};
+use crate::ops::{self, Error, LoginOpts, NewConnection, Request};
 use crate::policy::{self, Profile};
 use crate::rm::{self, Client};
 use serde_json::{Value, json};
@@ -142,6 +142,12 @@ fn run_with(
     if req.is_resource_write() {
         crate::resources::precheck(req)?;
     }
+    if let (Request::ConnectionAdd(n), true) = (req, ctx.dry_run) {
+        let c = new_connection(cfg, n)?;
+        return Ok(
+            json!({"dry_run": true, "guaranteed": false, "profile": profile.name(), "would_add": describe(&c, cfg)}),
+        );
+    }
     if policy::is_write(spec) && ctx.dry_run {
         return dry_run(req, profile, || {
             pick(cfg, ctx.connection.as_deref()).and_then(client)
@@ -162,12 +168,15 @@ fn run_with(
                 return Err(unknown_conn(cfg, name));
             }
             cfg.active = name.clone();
-            cfg.save()
-                .map_err(|e| Error::new("config_write_failed", &e, 1, false))?;
+            cfg.save().map_err(config_failed)?;
             Ok(json!({"active": name}))
         }
         Request::AuthStatus => auth_status(conn()?),
-        Request::AuthLogin { no_browser } => auth_login(conn()?, *no_browser),
+        Request::ConnectionAdd(n) => connection_add(cfg, n),
+        Request::AuthLogin(o) => {
+            let c = conn()?.clone();
+            login_and_remember(cfg, &c, o)
+        }
         Request::AuthLogout => auth_logout(conn()?),
         Request::UserMe => user_me(&client(conn()?)?),
         r if r.is_issue_write() => crate::writes::execute(&client(conn()?)?, r),
@@ -278,6 +287,9 @@ fn credentials(c: &Conn) -> Value {
                 o["expires_at"] = json!(t.expires_at);
                 o["expired"] = json!(t.expires_at <= cfg::now());
             }
+            if let Some(s) = t.scopes() {
+                o["scopes"] = json!(s);
+            }
             o
         }
         None => json!({"state": "missing", "tokens_variable": cfg::env_vars(&c.name, "tokens")[0]}),
@@ -303,6 +315,117 @@ fn env_tokens_var(c: &Conn) -> Option<String> {
         Some((_, cfg::Source::Env(v))) => Some(v),
         _ => None,
     }
+}
+
+fn new_connection(cfg: &Cfg, n: &NewConnection) -> Result<Conn, Error> {
+    let bad = |m: String| Error::validation("invalid_connection", &m);
+    let mut c = cfg::new_conn(cfg, &n.name, &n.url).map_err(bad)?;
+    if n.client_id.trim().is_empty() {
+        return Err(bad("client id required".into()));
+    }
+    c.auth = "oauth".into();
+    c.client_id = n.client_id.trim().into();
+    c.port = n.port;
+    c.oob = n.login.oob;
+    if c.oob && n.secret_stdin && !n.no_login {
+        return Err(bad(format!(
+            "stdin cannot give both the secret and, later, the code: set {} instead of --secret-stdin, or add --no-login and run 'auth login' afterwards",
+            cfg::env_vars(&c.name, "client_secret")[0]
+        )));
+    }
+    if let Some(s) = &n.login.scopes {
+        c.scopes = chosen_scopes(s)?;
+    }
+    Ok(c)
+}
+
+/// `--scopes`: a list, or `auto` (kept as an empty one).
+fn chosen_scopes(s: &str) -> Result<String, Error> {
+    if s.trim() == "auto" {
+        return Ok(String::new());
+    }
+    let v = auth::parse_scopes(s).map_err(|m| Error::validation("invalid_scopes", &m))?;
+    if v.is_empty() {
+        return Err(Error::validation(
+            "invalid_scopes",
+            "no scopes given; use 'auto' for the automatic choice",
+        ));
+    }
+    Ok(v)
+}
+
+fn config_failed(m: String) -> Error {
+    Error::new("config_write_failed", &m, 1, false)
+}
+
+/// Saves the Connection first and logs in second: a login that fails is repeated with `auth login`.
+fn connection_add(cfg: &mut Cfg, n: &NewConnection) -> Result<Value, Error> {
+    cfg.sync().map_err(config_failed)?;
+    let c = new_connection(cfg, n)?;
+    if n.secret_stdin {
+        let mut l = String::new();
+        std::io::stdin().read_line(&mut l).map_err(|e| {
+            Error::validation("no_secret", &format!("cannot read the client secret: {e}"))
+        })?;
+        if l.trim().is_empty() {
+            return Err(Error::validation(
+                "no_secret",
+                "--secret-stdin: the first line of stdin is empty",
+            ));
+        }
+        cfg::secret_set(&c.name, "client_secret", l.trim())
+            .map_err(|m| Error::new("keyring_unavailable", &m, 1, false))?;
+    }
+    cfg::secret_del(&c.name, "tokens"); // left over from a removed Connection of that name
+    cfg.sync().map_err(config_failed)?;
+    cfg.connections.push(c.clone());
+    if cfg.active.is_empty() {
+        cfg.active = c.name.clone();
+    }
+    cfg.save().map_err(config_failed)?;
+    let mut out = json!({"connection": c.name, "saved": true, "active": cfg.active == c.name, "logged_in": false});
+    if n.no_login {
+        return Ok(out);
+    }
+    let l = login_and_remember(cfg, &c, &n.login).map_err(|mut e| {
+        e.message = format!("the Connection was saved, but not logged in: {}", e.message);
+        e
+    })?;
+    for (k, v) in l.as_object().into_iter().flatten() {
+        out[k] = v.clone();
+    }
+    Ok(out)
+}
+
+/// Keeps the scopes the user named for the next login: a list once it worked, `auto` at once (the old list is unwanted
+/// whether or not this login succeeds).
+fn login_and_remember(cfg: &mut Cfg, saved: &Conn, o: &LoginOpts) -> Result<Value, Error> {
+    let mut c = saved.clone();
+    c.passive |= o.app_page;
+    c.oob |= o.oob;
+    let Some(s) = &o.scopes else {
+        return auth_login(&c, o.no_browser);
+    };
+    c.scopes = chosen_scopes(s)?;
+    c.passive = false;
+    if c.scopes.is_empty() {
+        remember_scopes(cfg, &c)?;
+        return auth_login(&c, o.no_browser);
+    }
+    let out = auth_login(&c, o.no_browser)?;
+    remember_scopes(cfg, &c)?;
+    Ok(out)
+}
+
+fn remember_scopes(cfg: &mut Cfg, c: &Conn) -> Result<(), Error> {
+    cfg.sync().map_err(config_failed)?;
+    // the env-only Connection is not in the file and is never saved
+    if let Some(x) = cfg.connections.iter_mut().find(|x| x.name == c.name) {
+        x.scopes = c.scopes.clone();
+        x.passive = false;
+        cfg.save().map_err(config_failed)?;
+    }
+    Ok(())
 }
 
 /// Authorization-code login without the TUI. The URL goes to stderr (stdout stays the result); tokens go to the keyring and
@@ -342,16 +465,29 @@ fn auth_login(c: &Conn, no_browser: bool) -> Result<Value, Error> {
         }
         Err(m) => return Err(Error::new("network", &m, 8, true)),
     }
-    let announce = |url: String| {
+    let Some(grant) = auth::grant(c).map_err(|m| Error::new("network", &m, 8, true))? else {
+        return Err(Error::new(
+            "scopes_unknown",
+            &format!(
+                "the Server does not tell which scopes the application has, and Redmine refuses a login that asks for one it lacks. A Redmine administrator can run 'redmine_tui --profile operator --connection {0} auth login --app-page' and press Authorize on the application page (grants every scope of the application); anyone else asks the administrator for the list and runs 'redmine_tui --profile operator --connection {0} auth login --scopes \"view_issues ...\"'",
+                c.name
+            ),
+            10,
+            false,
+        ));
+    };
+    if auth::fixed_scopes(c).is_some() && !c.passive {
+        eprintln!(
+            "note: asking for a fixed list of scopes; if Redmine calls the scope invalid, the application lacks one of them"
+        );
+    }
+    let announce = |url: String, redirect: String| {
         if c.passive {
             eprintln!("Open the application page {url} and press Authorize.");
             if c.oob {
                 eprintln!("Then paste the Authorization code it shows and press Enter:");
             } else {
-                eprintln!(
-                    "Waiting up to 3 minutes for the redirect to {}.",
-                    cfg::redirect_uri(c)
-                );
+                eprintln!("Waiting up to 3 minutes for the redirect to {}.", redirect);
             }
             return;
         }
@@ -363,7 +499,7 @@ fn auth_login(c: &Conn, no_browser: bool) -> Result<Value, Error> {
         } else {
             eprintln!(
                 "Waiting up to 3 minutes for the redirect to {}; on another machine forward that port first (ssh -L).",
-                cfg::redirect_uri(c)
+                redirect
             );
         }
     };
@@ -374,8 +510,9 @@ fn auth_login(c: &Conn, no_browser: bool) -> Result<Value, Error> {
             .map_err(|e| format!("cannot read the code: {e}"))?;
         Ok(l)
     };
-    let tokens = auth::login_with(
+    let tokens = auth::login(
         c,
+        &grant,
         secret.as_deref(),
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         announce,
@@ -385,12 +522,19 @@ fn auth_login(c: &Conn, no_browser: bool) -> Result<Value, Error> {
     .map_err(|m| {
         Error::new(
             "login_failed",
-            &format!("connection '{}': {m}", c.name),
+            &if m == auth::BAD_CLIENT {
+                format!(
+                    "connection '{0}': {m}; store it with 'redmine_tui --store-secret {0} client_secret' (the secret on stdin) and log in again",
+                    c.name
+                )
+            } else {
+                format!("connection '{}': {m}", c.name)
+            },
             3,
             false,
         )
     })?;
-    cfg::secret_set(&c.name, "tokens", &serde_json::to_string(&tokens).unwrap_or_default()).map_err(|m| {
+    auth::save_tokens(&c.name, &tokens).map_err(|m| {
         Error::new(
             "keyring_unavailable",
             &format!("logged in, but the tokens cannot be stored in the OS keyring ({m}); they were discarded, nothing was printed. Supply tokens through {} instead", cfg::env_vars(&c.name, "tokens")[0]),
@@ -401,6 +545,12 @@ fn auth_login(c: &Conn, no_browser: bool) -> Result<Value, Error> {
     let mut out = json!({"connection": c.name, "logged_in": true, "stored": "keyring"});
     if tokens.expires_at != 0 {
         out["expires_at"] = json!(tokens.expires_at);
+    }
+    if let Some(s) = tokens.scopes() {
+        out["scopes"] = json!(s);
+    }
+    if let Some(w) = tokens.admin_warning() {
+        eprintln!("{w}");
     }
     if let Some(v) = env_tokens_var(c) {
         out["env_tokens_set"] = json!(v);

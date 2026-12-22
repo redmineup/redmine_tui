@@ -180,7 +180,10 @@ fn request_of(item: &Value) -> Result<(crate::cli::Global, Request), Error> {
         || req.is_resource_write()
         || matches!(
             req,
-            Request::ConnectionUse { .. } | Request::AuthLogin { .. } | Request::AuthLogout
+            Request::ConnectionUse { .. }
+                | Request::ConnectionAdd(_)
+                | Request::AuthLogin(_)
+                | Request::AuthLogout
         )
     {
         let mut e = Error::new(

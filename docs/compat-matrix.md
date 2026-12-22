@@ -6,9 +6,10 @@ Sources: redmine_6 (6.1.5, Doorkeeper 5.8.2), /Users/bkv/dev/plugins/*, herdr 0.
 | Finding | Consequence |
 |---|---|
 | Doorkeeper `grant_flows ['authorization_code']` only (config/initializers/30-redmine.rb) | Auth code flow only. No device/password flow. |
-| Every Redmine OAuth app is **confidential** (redmineup_agent README; admin form has no public toggle) | **Client secret is mandatory** for OAuth. "Public client + PKCE" is not available. Send PKCE S256 anyway (Doorkeeper 5.8 supports it) but the secret is still required. Spec §2.1 public-client path = dropped. |
-| `force_ssl_in_redirect_uri` exempts localhost/127.0.0.1 | `http://127.0.0.1:<port>/callback` loopback works. Admin must register the exact URI; fixed port needed (Doorkeeper matches exact URI). Pick default port, make configurable. |
-| Scopes = Redmine permission names (+`admin`), `enforce_configured_scopes` | Request scopes per feature (view_issues, edit_issues, add_issue_notes, ...). Granted scopes may be fewer. |
+| Every Redmine OAuth app is **confidential** (redmineup_agent README; admin form has no public toggle) | A client secret is needed, unless the application was made non-confidential in the database (ADR-0002). "Public client + PKCE" is not available. Send PKCE S256 anyway (Doorkeeper 5.8 supports it) as well. Spec §2.1 public-client path = dropped. |
+| `force_ssl_in_redirect_uri` exempts localhost/127.0.0.1 | `http://127.0.0.1:<port>/callback` loopback works. Doorkeeper 5.8 ignores the port of a loopback IP (`URIChecker.matches?`, RFC 8252), so only host and path must match; `localhost` needs the exact port. |
+| Scopes = Redmine permission names (+`admin`), `enforce_configured_scopes` | One requested scope the application lacks refuses the whole request (`ScopeChecker`), rendered on Redmine's page (`handle_auth_errors` is `:render`); no scope gives only public permissions. The application's list is visible to administrators only, but the token response names the granted ones. See ADR-0017. |
+| redmineup_agent publishes `/.well-known/oauth-authorization-server`; its `/mcp/authorize` intersects the requested scopes with the application's | Used for the automatic scopes. Metadata seen live on redmineup.com; the login through it is not verified. |
 | Tokens hashed server-side | Refresh token expiry/rotation: LIVE (not in config; check `use_refresh_token`). |
 | Redmine <6.1 | API key header `X-Redmine-API-Key`. |
 

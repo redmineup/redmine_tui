@@ -288,22 +288,31 @@ import base64
 CLIENT_ID = os.environ.get("MOCK_CLIENT_ID", "cid")
 CLIENT_SECRET = os.environ.get("MOCK_CLIENT_SECRET", "cs3cret")
 EXPIRES_IN = int(os.environ.get("MOCK_EXPIRES_IN", "3600"))
+APP_SCOPES = os.environ.get("MOCK_APP_SCOPES", "view_issues").split()  # ticked in the application
+METADATA = os.environ.get("MOCK_OAUTH_METADATA") == "1"  # a Server whose own authorization endpoint narrows the scopes (as the RedmineUP Agent plugin does)
+PUBLIC_CLIENT = os.environ.get("MOCK_PUBLIC_CLIENT") == "1"  # non-confidential application: the client ID alone is enough
 NO_OAUTH = os.environ.get("MOCK_NO_OAUTH") == "1"  # Redmine < 6.1: no /oauth routes at all
 OAUTH = {"codes": {}, "access": set(), "refresh": set(), "n": 0, "grants": [], "fail_refresh": False}
 def bearer_ok(h):
     a = h.headers.get("Authorization", "")
     return a.startswith("Bearer ") and a[7:] in OAUTH["access"]
-def oauth_new_tokens():
+def oauth_new_tokens(scope):
     OAUTH["n"] += 1
     at, rt = f"at-{OAUTH['n']}-{os.urandom(4).hex()}", f"rt-{OAUTH['n']}-{os.urandom(4).hex()}"
-    OAUTH["access"].add(at); OAUTH["refresh"].add(rt)
-    return {"access_token": at, "token_type": "Bearer", "expires_in": EXPIRES_IN, "refresh_token": rt, "scope": "view_issues"}
+    OAUTH["access"].add(at); OAUTH["refresh"].add(rt); OAUTH["scope"] = scope
+    return {"access_token": at, "token_type": "Bearer", "expires_in": EXPIRES_IN, "refresh_token": rt, "scope": scope}
 def oauth_get(h, p, q):
     """Returns True when the request was an OAuth/stand-control route and has been answered."""
-    if p == "/__oauth": h.send(200, {"grants": OAUTH["grants"], "live_access": len(OAUTH["access"]), "live_refresh": len(OAUTH["refresh"])}); return True
+    if p == "/__oauth": h.send(200, {"asked": OAUTH.get("asked"), "grants": OAUTH["grants"], "live_access": len(OAUTH["access"]), "live_refresh": len(OAUTH["refresh"])}); return True
     if p == "/__oauth/expire": OAUTH["access"].clear(); h.send(200, {}); return True  # every access token is now refused (expired)
     if p == "/__oauth/fail_refresh": OAUTH["fail_refresh"] = q.get("on", "1") == "1"; h.send(200, {}); return True
     if p == "/__oauth/revoke_refresh": OAUTH["refresh"].clear(); h.send(200, {}); return True
+    if METADATA and p == "/.well-known/oauth-authorization-server":
+        base = f"http://{h.headers['Host']}"
+        h.send(200, {"issuer": base, "authorization_endpoint": f"{base}/mcp/authorize", "token_endpoint": f"{base}/oauth/token", "scopes_supported": ["view_issues", "view_deals", "admin"]}); return True
+    if METADATA and p == "/mcp/authorize":
+        OAUTH["asked"] = q.get("scope", "").split()
+        q = {**q, "scope": " ".join(x for x in OAUTH["asked"] if x in APP_SCOPES)}; p = "/oauth/authorize"
     if not p.startswith("/oauth/"): return False
     if NO_OAUTH: h.send(404, {}); return True
     if p == "/oauth/authorize":
@@ -311,8 +320,9 @@ def oauth_get(h, p, q):
         if not q.get("client_id") or not q.get("redirect_uri"): h.send(400, {"error": "invalid_request"}); return True
         oob = q["redirect_uri"] == "urn:ietf:wg:oauth:2.0:oob"
         if q["client_id"] != CLIENT_ID or not (oob or re.fullmatch(r"http://127\.0\.0\.1:\d+/callback", q["redirect_uri"])): h.send(400, {"error": "invalid_client_or_redirect"}); return True
+        if not set(q.get("scope", "").split()) <= set(APP_SCOPES): h.send(400, {"error": "invalid_scope"}); return True  # Doorkeeper refuses the whole request, on its own page
         code = f"code-{os.urandom(6).hex()}"
-        OAUTH["codes"][code] = {"challenge": q.get("code_challenge"), "redirect": q["redirect_uri"]}
+        OAUTH["codes"][code] = {"challenge": q.get("code_challenge"), "redirect": q["redirect_uri"], "scope": q.get("scope") or "view_project"}
         if oob: h.send(200, {"code": code}); return True  # out-of-band: the Server shows the code (JSON here) instead of redirecting
         loc = q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": code, **({"state": q["state"]} if q.get("state") else {})})
         h.send_response(302); h.send_header("Location", loc); h.send_header("Content-Length", "0"); h.end_headers(); return True
@@ -321,17 +331,17 @@ def oauth_token(h):
     raw = h.rfile.read(int(h.headers.get("Content-Length", 0))).decode()
     f = dict(urllib.parse.parse_qsl(raw))
     OAUTH["grants"].append(f.get("grant_type"))
-    if f.get("client_id") != CLIENT_ID or f.get("client_secret") != CLIENT_SECRET: return h.send(401, {"error": "invalid_client"})
+    if f.get("client_id") != CLIENT_ID or not (f.get("client_secret") == CLIENT_SECRET or (PUBLIC_CLIENT and not f.get("client_secret"))): return h.send(401, {"error": "invalid_client"})
     if f.get("grant_type") == "authorization_code":
         c = OAUTH["codes"].pop(f.get("code"), None)
         if not c or c["redirect"] != f.get("redirect_uri"): return h.send(400, {"error": "invalid_grant"})
         want = base64.urlsafe_b64encode(hashlib.sha256(f.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()
         if c["challenge"] and want != c["challenge"]: return h.send(400, {"error": "invalid_grant", "error_description": "PKCE verification failed"})
-        return h.send(200, oauth_new_tokens())
+        return h.send(200, oauth_new_tokens(c["scope"]))
     if f.get("grant_type") == "refresh_token":
         if OAUTH["fail_refresh"] or f.get("refresh_token") not in OAUTH["refresh"]: return h.send(400, {"error": "invalid_grant", "error_description": "The provided refresh token is invalid, expired or revoked"})
         OAUTH["refresh"].discard(f["refresh_token"])  # rotation: the old refresh token is spent
-        return h.send(200, oauth_new_tokens())
+        return h.send(200, oauth_new_tokens(OAUTH["scope"]))
     h.send(400, {"error": "unsupported_grant_type"})
 
 # --- checklists --- redmine_checklists API (issues 40 and 41 only; other issues keep the old fixed answer in do_GET). Shape follows

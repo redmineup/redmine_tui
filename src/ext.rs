@@ -1168,7 +1168,12 @@ fn host_call(ctx: &Ctx, p: &Value, g: &Grant) -> Result<Value, Error> {
     if req.is_extension()
         || matches!(
             name,
-            "batch.run" | "attachment.download" | "connection.use" | "auth.login" | "auth.logout"
+            "batch.run"
+                | "attachment.download"
+                | "connection.use"
+                | "connection.add"
+                | "auth.login"
+                | "auth.logout"
         )
         || spec.is_none()
     {
