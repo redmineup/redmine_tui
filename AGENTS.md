@@ -23,6 +23,10 @@ Runtime env set by Herdr (only when it hosts the pane): `HERDR_WORKSPACE_ID`, `H
 
 **Two modes (ADR-0014).** The TUI runs in *Herdr mode* (inside a Herdr pane) or *standalone mode*. `herdr_env::detect` is the only place that decides: `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` both set and the `herdr` CLI reachable; `main` calls it once and passes the result to `App::new` as `App.herdr`. Never read `HERDR_*` elsewhere to gate a feature. Standalone hides everything agent-related (3 Agents section, `g`, `a`, their footer hints, Help entries, mouse targets), never runs the `herdr` binary. The config dir is the same in both modes and for the CLI: `REDMINE_TUI_CONFIG_DIR`, else `~/.config/redmine-tui` (`cfg::dir`); Herdr's `HERDR_PLUGIN_CONFIG_DIR` is ignored and Herdr is never asked. Keyring service is `redmine-tui` (reads fall back to the old `herdr-redmine`). A new agent feature must be gated on `App.herdr`, in key handling and in rendering/hit-testing. Stand `scripts/stand/p2-1.sh` shows both modes; `scripts/stand/p2-gate.sh` runs everything (P1 gate plus the P2 stands).
 
+## Branches and CI
+
+On GitHub: `feature/<name>` and `fix/<name>` branch from `dev` and return to it by pull request; `dev` goes to `master` (default) by pull request. `.github/workflows/ci.yml` runs on every pull request to `dev` or `master` and on pushes to them: fmt, clippy, tests, smoke and all stands on macOS; clippy, unit tests and smoke on Linux. A new stand named `p<N>-<N>.sh` is picked up by itself.
+
 ## Architecture
 
 - `app.rs` (the bulk): the `App` state machine — views, filters, forms, pickers, modals, hit-testing for mouse. Event loop is `App::run`.
