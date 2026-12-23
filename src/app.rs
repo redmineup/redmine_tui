@@ -4,6 +4,7 @@ use crate::cfg::{self, Cfg, Conn};
 use crate::context::{self, CtxItem, Note};
 use crate::rich::{self, Fmt};
 use crate::screens::{self, Data, MoveReq, ScopeDecl, ScopeSel, ScreenDecl};
+use crate::attachments::{self, safe_name};
 use crate::rm::{s, Client, Err};
 use crate::select::{self, Sel};
 use crate::store::{Assoc, Store};
@@ -109,7 +110,7 @@ pub enum FormKind {
     /// `advanced` also shows the rarely needed OAuth fields.
     NewConn { advanced: bool },
     Search,
-    Download(String, String),
+    Download { name: String, id: u64, size: Option<u64> },
     OobCode,
     Scopes(Conn),
     /// The client secret the Server asked for; then the login runs again.
@@ -1849,7 +1850,7 @@ impl App {
             KeyCode::Char('u') => self.pick_assignee(),
             KeyCode::Char('a') if self.herdr => self.pick_agent(),
             KeyCode::Char('d') => {
-                let atts: Vec<(String, String)> = issue["attachments"].as_array().map(|a| a.iter().map(|x| (format!("{} ({} bytes)", s(&x["filename"]), s(&x["filesize"])), format!("{}\n{}", s(&x["filename"]).replace('/', "_"), s(&x["content_url"])))).collect()).unwrap_or_default();
+                let atts: Vec<(String, String)> = issue["attachments"].as_array().map(|a| a.iter().map(|x| (format!("{} ({} bytes)", s(&x["filename"]), s(&x["filesize"])), format!("{}\n{}\n{}", x["id"], x["filesize"], s(&x["filename"])))).collect()).unwrap_or_default();
                 if atts.is_empty() {
                     self.fail("No attachments");
                 } else {
@@ -2051,10 +2052,13 @@ impl App {
         let mut dl_err = vec![];
         let _ = std::fs::create_dir_all(&c.att_dir);
         for i in c.items.iter().filter(|i| i.on) {
-            if let (Some((name, url)), Some(cl)) = (&i.attach, &self.client)
-                && let Err(e) = cl.download(url, &std::path::Path::new(&c.att_dir).join(name)) {
-                    dl_err.push(format!("{name}: {e}"));
+            if let (Some((name, id, size)), Some(cl)) = (&i.attach, &self.client) {
+                let path = std::path::Path::new(&c.att_dir).join(name);
+                let _ = std::fs::remove_file(&path); // our own directory: a copy from an earlier send is replaced
+                if let Err(e) = attachments::save(cl, *id, &path, *size) {
+                    dl_err.push(format!("{name}: {}", e.message));
                 }
+            }
         }
         self.busy("Sending context to agent…");
         let r = agent::prompt(&live.pane, &text);
@@ -2289,21 +2293,18 @@ impl App {
                     self.modal = Modal::Form(f);
                 }
             },
-            FormKind::Download(name, url) => {
+            FormKind::Download { name, id, size } => {
                 let path = std::path::PathBuf::from(f.fields[0].val.trim());
                 if path.exists() {
                     self.fail(format!("{} already exists; choose another path", path.display()));
                     return self.modal = Modal::Form(f);
                 }
                 self.busy(&format!("Downloading {name}…"));
-                let r = self.client.as_ref().map(|c| c.download(url, &path));
+                let r = self.client.as_ref().map(|c| attachments::save(c, *id, &path, *size));
                 self.busy = None;
                 match r {
                     Some(Ok(n)) => self.ok(format!("✓ Saved {n} bytes to {}", path.display())),
-                    Some(Err(e)) => {
-                        let _ = std::fs::remove_file(&path);
-                        self.fail(format!("Download failed: {e}"));
-                    }
+                    Some(Err(e)) => self.fail(format!("Download failed: {}", e.message)),
                     None => {}
                 }
             }
@@ -2558,9 +2559,12 @@ impl App {
                 }
             }
             PickKind::Attachment => {
-                let (name, url) = val.split_once('\n').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                let mut v = val.splitn(3, '\n');
+                let id = v.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let size = v.next().and_then(|x| x.parse().ok());
+                let name = safe_name(v.next().unwrap_or(""), id);
                 let home = std::env::var("HOME").unwrap_or_default();
-                self.modal = Modal::Form(Form { title: "Download attachment".into(), help: "Choose where to save it. Existing files are never overwritten.".into(), fields: vec![Field { label: "Save to".into(), val: format!("{home}/Downloads/{name}"), secret: false }], sel: 0, kind: FormKind::Download(name, url) });
+                self.modal = Modal::Form(Form { title: "Download attachment".into(), help: "Choose where to save it. Existing files are never overwritten.".into(), fields: vec![Field { label: "Save to".into(), val: format!("{home}/Downloads/{name}"), secret: false }], sel: 0, kind: FormKind::Download { name, id, size } });
             }
         }
     }
