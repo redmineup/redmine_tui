@@ -29,7 +29,7 @@ pub fn active() -> Style {
     bold().fg(PANEL).bg(ACCENT)
 }
 /// Paints the cursor row; muted text is lifted so it stays readable on the fill.
-fn cursor(mut l: Line<'static>, focused: bool) -> Line<'static> {
+pub fn cursor(mut l: Line<'static>, focused: bool) -> Line<'static> {
     let (bg, lifted) = if focused { (CURSOR, TEXT) } else { (SURFACE1, SUBTEXT) };
     for sp in l.spans.iter_mut().filter(|sp| sp.style.fg == Some(MUTED)) {
         sp.style.fg = Some(lifted);
@@ -52,7 +52,7 @@ fn short_date(v: &Value) -> String {
 }
 
 /// Truncates with an ellipsis and pads to exactly `w` columns.
-fn fit(t: &str, w: usize) -> String {
+pub fn fit(t: &str, w: usize) -> String {
     let mut o = String::new();
     let mut cw = 0;
     for c in t.chars() {
@@ -92,7 +92,6 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.buffer_mut().set_style(full, Style::default().fg(TEXT));
     let [head, chips_a, body, msg, bar_a] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1), Constraint::Length(1)]).areas(f.area());
     let view = match app.view {
-        View::Conns => "Connections",
         View::Issues => "Issues",
         View::Detail => "Issue",
         View::Agents => "Agents",
@@ -116,7 +115,6 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let wide = is_expanded(app);
     match app.view {
-        View::Conns => conns(f, body, app),
         View::Issues | View::Detail if wide => {
             let lw = (body.width as u32 * app.split as u32 / 100) as u16;
             let (l, r) = (Rect { width: lw, ..body }, Rect { x: body.x + lw, width: body.width - lw, ..body });
@@ -137,6 +135,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     f.render_widget(Paragraph::new(Span::styled(app.msg.0.clone(), if app.msg.1 { Style::default().fg(RED) } else { Style::default().fg(GREEN) })), msg);
     bottom_bar(f, app, bar_a);
+    crate::conns_ui::draw(f, app);
     modal(f, app);
 }
 
@@ -206,7 +205,6 @@ fn chips(f: &mut Frame, app: &App, a: Rect) {
 
 fn bar_hints(view: View, herdr: bool) -> Vec<(&'static str, &'static str, KeyCode)> {
     let mut h: Vec<(&'static str, &'static str, KeyCode)> = match view {
-        View::Conns => vec![("Enter", "connect", KeyCode::Enter), ("n", "new", KeyCode::Char('n')), ("l", "login", KeyCode::Char('l')), ("o", "login with a code", KeyCode::Char('o')), ("x", "logout", KeyCode::Char('x')), ("D", "delete", KeyCode::Char('D')), ("Esc", "back", KeyCode::Esc), ("?", "help", KeyCode::Char('?'))],
         View::Issues => vec![("Tab", "issue", KeyCode::Tab), ("←→", "page", KeyCode::Right), ("/", "search", KeyCode::Char('/')), ("q", "query", KeyCode::Char('q')), ("P", "project", KeyCode::Char('P')), ("f", "status", KeyCode::Char('f')), ("s", "sort", KeyCode::Char('s')), ("G", "group", KeyCode::Char('G')), ("x", "reset", KeyCode::Char('x')), ("Y", "copy", KeyCode::Char('Y')), ("?", "help", KeyCode::Char('?'))],
         View::Detail => vec![("Tab", "list", KeyCode::Tab), ("1-3", "section", KeyCode::Char('1')), ("←→", "prev/next", KeyCode::Right), ("n", "link", KeyCode::Char('n')), ("b", "back", KeyCode::Char('b')), ("d", "download", KeyCode::Char('d')), ("c", "note", KeyCode::Char('c')), ("s", "status", KeyCode::Char('s')), ("p", "priority", KeyCode::Char('p')), ("u", "assignee", KeyCode::Char('u')), ("a", "agent", KeyCode::Char('a')), ("Y", "copy", KeyCode::Char('Y')), ("?", "help", KeyCode::Char('?'))],
         View::Agents => vec![("Enter", "open issue", KeyCode::Enter), ("f", "focus", KeyCode::Char('f')), ("l", "relink", KeyCode::Char('l')), ("p", "primary", KeyCode::Char('p')), ("d", "unlink", KeyCode::Char('d')), ("Esc", "back", KeyCode::Esc)],
@@ -262,17 +260,6 @@ fn bar_hints_for(app: &App) -> Vec<(&'static str, &'static str, KeyCode)> {
 fn usable(app: &App, key: &str) -> bool {
     let session = |issue| app.arows(issue).get(app.arow_sel).cloned();
     match app.view {
-        View::Conns => {
-            let c = app.cfg.connections.get(app.conn_sel);
-            match key {
-                "Enter" => c.is_some_and(|c| c.auth == "oauth" || app.conn_ok(c)),
-                "l" | "o" => c.is_some_and(|c| c.auth == "oauth"),
-                "x" => c.is_some_and(|c| app.conn_ok(c)),
-                "D" => c.is_some(),
-                "Esc" => app.client.is_some(),
-                _ => true,
-            }
-        }
         View::Issues => match key {
             "Tab" | "Y" => app.cur_id().is_some_and(|id| app.detail_err.as_ref().is_none_or(|e| e.0 != id)),
             "←→" => app.has_page(-1) || app.has_page(1),
@@ -363,32 +350,6 @@ fn bottom_bar(f: &mut Frame, app: &App, a: Rect) {
 }
 
 // ---------- connections / list ----------
-
-fn conns(f: &mut Frame, a: Rect, app: &App) {
-    let inner = Block::bordered().inner(a);
-    let mut lines = vec![];
-    for (i, c) in app.cfg.connections.iter().enumerate() {
-        let active = app.client.is_some() && app.cfg.active == c.name;
-        let st = if active { "● active" } else if app.conn_ok(c) { "○ credentials stored" } else { "✗ not logged in" };
-        let mut l = Line::raw(fit(&format!("{:<18} {:<40} {:<7} {}", c.name, c.url, c.auth, st), inner.width as usize));
-        if i == app.conn_sel {
-            l = cursor(l, true);
-        }
-        if (i as u16) < inner.height {
-            hit(app, Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 }, Hit::ConnRow(i));
-        }
-        lines.push(l);
-    }
-    if lines.is_empty() {
-        lines.push(Line::raw("No connections yet. Press n to add one."));
-    }
-    if let Some(sc) = app.cfg.connections.get(app.conn_sel).and_then(|c| app.scopes.get(&c.name)) {
-        lines.push(Line::raw(""));
-        lines.push(Line::raw(format!("Granted scopes ({}); your Redmine roles still apply on top. Press l to log in again after the application changed.", sc.len())));
-        lines.push(Line::from(Span::styled(sc.join(" "), dim())));
-    }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(Block::bordered().border_style(focus_border(true)).title(" Redmine connections ")), a);
-}
 
 fn issue_list(f: &mut Frame, a: Rect, app: &App) {
     let focused = app.view == View::Issues;
@@ -777,6 +738,7 @@ fn modal(f: &mut Frame, app: &App) {
     match &app.modal {
         Modal::None => {}
         Modal::Help(h) => crate::help::draw(f, app, h),
+        Modal::Scopes(v) => crate::conns_ui::scopes(f, app, v),
         Modal::Wait(t) => {
             let lines = flat(t, popup::text_width(f));
             let p = Popup { title: "Waiting for authorization", esc: "cancel", search: None, foot: "" };
@@ -790,11 +752,15 @@ fn modal(f: &mut Frame, app: &App) {
                 l.extend(flat(&fm.help, w).into_iter().map(|t| Line::from(Span::styled(t, dim()))));
                 l.push(Line::raw(""));
             }
+            if let Some(uri) = fm.redirect_uri() {
+                l.extend(flat(&format!("Redirect URI for the application (Ctrl+Y copies):\n{uri}"), w).into_iter().map(Line::raw));
+                l.push(Line::raw(""));
+            }
             let lw = fm.fields.iter().map(|x| x.label.width() + 2).max().unwrap_or(0).max(16);
             let mut last = 0; // the row where the edited value ends
             for (n, x) in fm.fields.iter().enumerate().filter(|(n, _)| fm.shown(*n)) {
-                let v = if x.secret { "•".repeat(x.val.chars().count()) } else { x.val.clone() };
-                let cur = if n == fm.sel { "▏" } else { "" };
+                let v = if x.secret { "•".repeat(x.val.chars().count()) } else if !x.choices.is_empty() { format!("‹ {} ›", x.val) } else { x.val.clone() };
+                let cur = if n == fm.sel && x.choices.is_empty() { "▏" } else { "" };
                 for (k, part) in flat(&format!("{v}{cur}"), w.saturating_sub(lw as u16)).into_iter().enumerate() {
                     let label = fit(if k == 0 { &x.label } else { "" }, lw);
                     l.push(Line::from(vec![Span::styled(label, if n == fm.sel { bold().fg(ACCENT) } else { dim() }), Span::raw(part)]));
@@ -803,7 +769,11 @@ fn modal(f: &mut Frame, app: &App) {
                     last = l.len() - 1;
                 }
             }
-            let foot = if fm.fields.len() > 1 { "next tab · previous shift+tab · clear ctrl+u · submit enter" } else { "clear ctrl+u · submit enter" };
+            let foot = match fm.kind {
+                FormKind::NewConn { .. } => "next tab · previous shift+tab · change ←→ · save & connect enter",
+                _ if fm.fields.len() > 1 => "next tab · previous shift+tab · clear ctrl+u · submit enter",
+                _ => "clear ctrl+u · submit enter",
+            };
             let body = popup::frame(f, app, &Popup { title: &fm.title, esc: "cancel", search: None, foot }, l.len());
             let top = popup::follow(0, last, body.height as usize);
             popup::scrollbar(f, body, l.len(), top);

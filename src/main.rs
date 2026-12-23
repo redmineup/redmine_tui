@@ -5,6 +5,8 @@ mod auth;
 mod batch;
 mod cfg;
 mod cli;
+mod conns;
+mod conns_ui;
 mod context;
 mod ctxread;
 mod delta;

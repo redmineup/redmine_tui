@@ -84,8 +84,10 @@ pub fn frame(f: &mut Frame, app: &App, p: &Popup, rows: usize) -> Rect {
         width: esc_w,
         ..row(0)
     };
-    f.render_widget(Paragraph::new(Span::styled(esc, active())), button);
-    hit(app, button, Hit::Key(KeyCode::Esc));
+    if !p.esc.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled(esc, active())), button);
+        hit(app, button, Hit::Key(KeyCode::Esc));
+    }
 
     if let Some(s) = &p.search {
         let line = if s.filtering {
