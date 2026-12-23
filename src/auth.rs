@@ -94,7 +94,7 @@ pub fn grant(c: &Conn) -> Result<Option<Grant>, String> {
         return Ok(Some(Grant { endpoint: own, scopes: s.to_string() }));
     }
     let url = format!("{}/.well-known/oauth-authorization-server", c.url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
+    let agent = crate::proxy::agent(&c.url).timeout(Duration::from_secs(20)).redirects(0).build();
     let meta = match agent.get(&url).call() {
         Ok(r) => r.into_string().ok().and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()),
         Err(ureq::Error::Status(code, _)) if code == 429 || code >= 500 => return Err(format!("the Server answered HTTP {code}, try again later")),
@@ -167,7 +167,7 @@ fn http_err(e: ureq::Error) -> String {
 
 fn token_request(c: &Conn, secret: Option<&str>, form: &[(&str, &str)]) -> Result<Tokens, String> {
     let url = format!("{}/oauth/token", c.url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
+    let agent = crate::proxy::agent(&c.url).timeout(Duration::from_secs(20)).redirects(0).build();
     let mut f = vec![("client_id", c.client_id.as_str())];
     if let Some(s) = secret {
         f.push(("client_secret", s));
@@ -195,7 +195,7 @@ pub fn refresh(c: &Conn, secret: Option<&str>, t: &Tokens) -> Result<Tokens, Str
 /// `Err` is a connection problem, not an answer.
 pub fn server_supports_oauth(c: &Conn) -> Result<bool, String> {
     let url = format!("{}/oauth/authorize", c.url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build();
+    let agent = crate::proxy::agent(&c.url).timeout(Duration::from_secs(20)).redirects(0).build();
     match agent.get(&url).call() {
         Ok(_) => Ok(true),
         Err(ureq::Error::Status(404, _)) => Ok(false),
