@@ -244,6 +244,12 @@ puts = [b for m, pth, b in LOG if m == "PUT" and pth == "/issues/1.json"]
 check(len(puts) == before + 1 and puts[-1].get("issue", {}).get("status_id") == 2, "screens: the confirmed move wrote the new status once")
 check(seen("Moved#1") or seen("Move#1"), "screens: the result is shown")
 send("\x1b", 0.6); check(seen("·Issues") and not seen("Closed(1)"), "screens: Esc goes back to the list")
+# attachment download: the metadata's content_url (http://x/...) is another host; only the Server's own path by id is used
+send("/"); send("\x15"); send("2"); send("\r", 1.5); send("\r", 1.0)
+saved = os.path.join(tempfile.mkdtemp(), "log.txt")
+send("d", 0.6); send("\r", 0.6); send(f"\x15{saved}"); send("\r", 1.5)
+check(os.path.exists(saved) and os.path.getsize(saved) == 120, "d saves an attachment whose content_url is on another host")
+send("x", 1.0)
 # new OAuth Connection (ADR-0017): short form, scopes asked for only when the Server does not tell them
 send("C", 0.6); send("n", 0.6)
 form = "\n".join(screen())

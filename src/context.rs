@@ -1,4 +1,5 @@
 //! What an Issue says (its notes) and the Context handed to an Agent.
+use crate::attachments::safe_name;
 use crate::rm::{clean, s};
 use regex::Regex;
 use serde_json::Value;
@@ -35,7 +36,7 @@ pub struct CtxItem {
     pub label: String,
     pub text: String,
     pub on: bool,
-    pub attach: Option<(String, String)>, // (filename, content_url), downloaded on send
+    pub attach: Option<(String, u64, Option<u64>)>, // (filename, attachment id, size), downloaded on send
 }
 
 pub fn ctx_items(issue: &Value, notes: &[Note], recent: usize, att_dir: &str) -> Vec<CtxItem> {
@@ -73,14 +74,19 @@ pub fn ctx_items(issue: &Value, notes: &[Note], recent: usize, att_dir: &str) ->
     if !rel.is_empty() {
         v.push(it("Related issues", "relations and children", rel.join("\n"), false));
     }
+    let mut taken = std::collections::HashSet::new();
     for a in issue["attachments"].as_array().into_iter().flatten() {
-        let name = s(&a["filename"]).replace('/', "_");
+        let id = a["id"].as_u64().unwrap_or(0);
+        let mut name = safe_name(&s(&a["filename"]), id);
+        if !taken.insert(name.clone()) {
+            name = format!("{id}-{name}"); // two attachments of one Issue may share a filename
+        }
         v.push(CtxItem {
             group: "Attachments",
             label: format!("{} ({} bytes)", name, s(&a["filesize"])),
             text: format!("Attachment {name} ({}), saved locally at {att_dir}/{name}", s(&a["content_type"])),
             on: false,
-            attach: Some((name, s(&a["content_url"]))),
+            attach: Some((name, id, a["filesize"].as_u64())),
         });
     }
     v

@@ -47,30 +47,13 @@ pub fn read(api: &dyn Api, req: &Request) -> Out {
     }
 }
 
-/// Streams the attachment into `dir` (default: the working directory) under a sanitized name. Never overwrites, never
-/// follows a planted symlink (`create_new`), removes a partial file, and fetches only the configured Server's own
-/// download path: the `content_url` in the metadata is not used.
-fn download(api: &dyn Api, id: u64, dir: Option<&str>, name: Option<&str>) -> Result<Value, Error> {
-    let dir = Path::new(dir.unwrap_or("."));
-    let dir = std::fs::canonicalize(dir)
-        .ok()
-        .filter(|d| d.is_dir())
-        .ok_or_else(|| {
-            Error::validation(
-                "invalid_dir",
-                &format!("--dir '{}' is not an existing directory", dir.display()),
-            )
-        })?;
-    let meta = metadata(api, id)?;
-    let raw = name
-        .map(str::to_string)
-        .unwrap_or_else(|| meta["filename"].as_str().unwrap_or("").to_string());
-    let filename = safe_name(&raw, id);
-    let path = dir.join(&filename);
+/// Fetches attachment `id` from the configured Server's own download path into `path`, which must not exist yet. A
+/// failed or short transfer leaves no file. The CLI, the TUI and the Context handoff all download through here.
+pub fn save(api: &dyn Api, id: u64, path: &Path, expected: Option<u64>) -> Result<u64, Error> {
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -94,7 +77,7 @@ fn download(api: &dyn Api, id: u64, dir: Option<&str>, name: Option<&str>) -> Re
         }
     };
     let fail = |e: Error| {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
         e
     };
     let bytes = api
@@ -108,7 +91,6 @@ fn download(api: &dyn Api, id: u64, dir: Option<&str>, name: Option<&str>) -> Re
             false,
         ))
     })?;
-    let expected = meta["filesize"].as_u64();
     if expected.is_some_and(|n| n != bytes) {
         return Err(fail(Error::new(
             "download_incomplete",
@@ -120,6 +102,31 @@ fn download(api: &dyn Api, id: u64, dir: Option<&str>, name: Option<&str>) -> Re
             true,
         )));
     }
+    Ok(bytes)
+}
+
+/// Streams the attachment into `dir` (default: the working directory) under a sanitized name. Never overwrites, never
+/// follows a planted symlink (`create_new`), removes a partial file, and fetches only the configured Server's own
+/// download path: the `content_url` in the metadata is not used.
+fn download(api: &dyn Api, id: u64, dir: Option<&str>, name: Option<&str>) -> Result<Value, Error> {
+    let dir = Path::new(dir.unwrap_or("."));
+    let dir = std::fs::canonicalize(dir)
+        .ok()
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| {
+            Error::validation(
+                "invalid_dir",
+                &format!("--dir '{}' is not an existing directory", dir.display()),
+            )
+        })?;
+    let meta = metadata(api, id)?;
+    let raw = name
+        .map(str::to_string)
+        .unwrap_or_else(|| meta["filename"].as_str().unwrap_or("").to_string());
+    let filename = safe_name(&raw, id);
+    let path = dir.join(&filename);
+    let expected = meta["filesize"].as_u64();
+    let bytes = save(api, id, &path, expected)?;
     Ok(json!({
         "id": id,
         "filename": filename,

@@ -192,18 +192,6 @@ impl Client {
     pub fn delete(&self, path: &str) -> Result<Value, Err> {
         self.json("DELETE", path, &[], Body::None)
     }
-    /// Only follows URLs on the configured host, so credentials never go elsewhere.
-    pub fn download(&self, url: &str, dest: &std::path::Path) -> Result<u64, Err> {
-        let (a, b) = (url::Url::parse(url).ok(), url::Url::parse(&self.conn.url).ok());
-        match (a, b) {
-            (Some(a), Some(b)) if a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default() => {}
-            _ => return Err(Err::Net("attachment URL is on a different host; refusing to send credentials".into())),
-        }
-        let r = self.send("GET", url, &[], Body::None)?;
-        let mut f = std::fs::File::create(dest).map_err(|e| Err::Net(e.to_string()))?;
-        std::io::copy(&mut r.into_reader(), &mut f).map_err(|e| Err::Net(e.to_string()))
-    }
-
     /// Streams `path` (on the configured Server) into `out`. Credentials go only to the configured origin: a redirect
     /// within it is followed (at most 3 hops), a redirect anywhere else is refused before any request is made to it.
     pub fn stream(&self, path: &str, out: &mut dyn std::io::Write) -> Result<u64, Err> {
@@ -297,4 +285,36 @@ fn err_text(r: ureq::Response) -> String {
             return clean(&a.iter().map(|e| e.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("; "));
         }
     if t.trim_start().starts_with('<') { String::new() } else { clean(&t.chars().take(200).collect::<String>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_download_by_id_signs_the_request_for_either_auth_mode() {
+        let oauth = Cred::Oauth {
+            tokens: auth::parse_tokens("tok").unwrap(),
+            secret: None,
+            from: cfg::Source::Env("T".into()),
+        };
+        for (cred, header) in [(Cred::Key("key1".into()), "X-Redmine-API-Key: key1"), (oauth, "Authorization: Bearer tok")] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut c = l.accept().unwrap().0;
+                let mut buf = [0; 4096];
+                let n = c.read(&mut buf).unwrap();
+                c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            });
+            let conn: Conn = toml::from_str(&format!("name = \"c\"\nurl = \"{url}\"\nauth = \"x\"\nallow_http = true\n")).unwrap();
+            let client = Client { conn, agent: ureq::AgentBuilder::new().redirects(0).build(), cred: RefCell::new(cred) };
+            let mut out = vec![];
+            assert_eq!(client.stream("/attachments/download/31", &mut out).unwrap(), 3);
+            let req = server.join().unwrap();
+            assert!(req.starts_with("GET /attachments/download/31 ") && req.contains(header), "{req}");
+        }
+    }
 }
