@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end smoke: mock Redmine on localhost, real TUI in a pty (API-key auth, macOS keychain)."""
-import json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse
+import json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "stand"))
@@ -72,6 +72,8 @@ def check(c, m):
     if not c:
         fails.append(m)
         if os.environ.get("DBG"): snaps[m] = "\n".join(l.rstrip() for l in screen() if l.strip())
+def delay(path, s=0, status=None):
+    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{port}/__delay?" + urllib.parse.urlencode(dict(path=path, s=s, **({"status": status} if status else {})))).read()
 def last_issues(): return [q for p, q in GETS if p == "/issues.json"][-1]
 
 t0 = time.time()
@@ -106,6 +108,12 @@ send("\t", 0.5)
 # selection on a forbidden issue shows the error in the pane
 send("j"); send("j", 1.5); check(seen("#3:") and (seen("permissiondenied") or seen("403")), "pane shows 403 for the selected issue")
 send("k"); send("k", 1.0)
+# double click on a list row: opens the issue and copies "#id subject"
+row = next(n for n, l in enumerate(screen()) if "Printer on fire" in l[:50])
+col = screen()[row].index("Printer on fire") + 1
+click(col, row + 1, 0.1); click(col, row + 1, 1.2)
+check(open(clip).read() == "#1 Printer on fire", "double click on a list row copies number and subject")
+send("b", 0.8)
 # mouse: click header "Subject" -> server sort
 click(14, 4, 1.0)
 check(last_issues().get("sort", "").startswith("subject"), "header click sorts by subject")
@@ -205,8 +213,35 @@ while time.time() - t0 < 20 and not seen("Printer on fire"): pump(0.3)
 check(seen("Printer on fire") and not seen("Agent"), "standalone: config fallback is $HOME/.config/redmine-tui")
 check(not os.path.exists(herdr_calls), "standalone: the herdr binary is still never run")
 send("Q", 0.5)
-# extension Screens, a Scope and a Move (ADR-0016): the agile extension registered in the config dir, standalone mode
+open(f"{cfgdir}/config.toml", "a").write(f'[[connection]]\nname = "oa"\nurl = "http://127.0.0.1:{port}"\nauth = "oauth"\nclient_id = "cid"\nallow_http = true\n')
+granted = "view_issues add_issues edit_issues view_wiki_pages view_wiki_edits edit_wiki_pages view_time_entries log_time view_news view_files view_documents view_calendar view_gantt admin helpdesk_view_tickets view_project"
+subprocess.run([exe, "--store-secret", "oa", "tokens"], input=json.dumps({"access": "a", "refresh": None, "expires_at": 0, "scope": granted}).encode(), check=True, env=dict(os.environ, REDMINE_TUI_CONFIG_DIR=cfgdir))
+# slow and failing Server (ADR-0019): the mock delays or refuses one path at a time
 os.waitpid(pid, 0)
+env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
+env.update(REDMINE_TUI_CONFIG_DIR=cfgdir, TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
+delay("/users/current.json", 3)
+out = b""
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(exe, [exe], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0)); ROWS = 40
+pump(1.0); send("?", 0.6); check(seen("Help"), "slow: keys work while connecting"); send("\x1b", 0.3)
+check(seen("Connectingto"), "slow: the header says it is connecting")
+delay("/users/current.json"); pump(3.5)
+check(seen("Printer on fire") and seen("Steps"), "slow: the list and the first issue arrive")
+delay("/issues/2.json", 3)
+send("j", 0.8); check(seen("#2Plainbug") and seen("loadingfullissue"), "slow: the list's summary shows at once")
+send("\t", 0.4); send("s", 0.4); check(seen("Loading#2") and not seen("Changestatus"), "slow: nothing is changed from a summary"); send("\t", 0.4)
+send("k", 3.5); check(seen("Steps") and not seen("loadingfullissue"), "slow: the late answer for #2 does not replace #1")
+delay("/issues/2.json")
+delay("/issues.json", 0, 500); send("r", 1.0)
+check(seen("Refreshfailed") and seen("STALE") and seen("Plain bug"), "failing: a refused refresh keeps the list")
+delay("/issues.json"); send("r", 1.0); check(not seen("STALE") and not seen("Refreshfailed"), "failing: r retries")
+delay("/issues.json", 8); send("r", 0.5); check(seen("Loadingissues"), "slow: the header says the list is loading")
+t0 = time.time(); send("Q", 0.3); os.waitpid(pid, 0); check(time.time() - t0 < 3, "slow: quit does not wait for the Server")
+delay("/issues.json")
+# extension Screens, a Scope and a Move (ADR-0016): the agile extension registered in the config dir, standalone mode
 agile = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "extensions", "agile", "agile"))
 reg = subprocess.run([exe, "--profile", "operator", "ext", "register", "agile", agile], capture_output=True, env=dict(os.environ, REDMINE_TUI_CONFIG_DIR=cfgdir), text=True)
 check(reg.returncode == 0, "agile extension registers: " + reg.stderr[:200])
@@ -243,10 +278,55 @@ send("\r", 4.0)
 puts = [b for m, pth, b in LOG if m == "PUT" and pth == "/issues/1.json"]
 check(len(puts) == before + 1 and puts[-1].get("issue", {}).get("status_id") == 2, "screens: the confirmed move wrote the new status once")
 check(seen("Moved#1") or seen("Move#1"), "screens: the result is shown")
+send("C", 1.0); check(seen("Connections") and seen("● smoke"), "popup: C opens over a board"); send("\x1b", 0.6); check(seen("Closed(1)") and not seen("esc close"), "popup: Esc goes back to the board")
 send("\x1b", 0.6); check(seen("·Issues") and not seen("Closed(1)"), "screens: Esc goes back to the list")
+# Connections popup: over the list, live status, Esc restores what was there
+send("C", 1.5)
+check(seen("Connections") and seen("● smoke") and seen("Connected") and seen("Permissions inherited from user role"), "C: popup with the active Connection, its live status and Auth mode")
+check(seen("refresh") and seen("filter") and not seen("login with code"), "popup: only the keys that can act on an API-key Connection")
+if os.environ.get("SHOW"): print("\n".join(l.rstrip() for l in screen()))
+send("/", 0.3); send("zzz", 0.4); check(seen("nothing matches"), "popup: the filter narrows the list"); send("\x1b", 0.4); check(seen("● smoke"), "popup: Esc clears the filter first")
+delay("/users/current.json", 2); send("r", 0.5); check(seen("Checking"), "popup: r asks again"); send("j", 0.2); send("\x1b", 0.5)
+check(not seen("Connections") and seen("·Issues"), "popup: Esc closes it while a check is still running")
+delay("/users/current.json", 0, 503); send("C", 1.0); send("r", 1.0); check(seen("Server error 503"), "popup: a failing Server is named")
+send("\r", 1.0); check(seen("Connections") and seen("smoke:"), "popup: a failed connect keeps the popup and says why"); delay("/users/current.json"); send("\x1b", 0.5)
+check(seen("smoke (Mock User)") and not seen("● smoke"), "popup: and keeps the current Connection")
+# attachment download: the metadata's content_url (http://x/...) is another host; only the Server's own path by id is used
+send("/"); send("\x15"); send("2"); send("\r", 1.5); send("\r", 1.0)
+saved = os.path.join(tempfile.mkdtemp(), "log.txt")
+send("d", 0.6); send("\r", 0.6); send(f"\x15{saved}"); send("\r", 1.5)
+check(os.path.exists(saved) and os.path.getsize(saved) == 120, "d saves an attachment whose content_url is on another host")
+send("x", 1.0)
+# Granted scopes: a compact summary in the popup, everything in the viewer
+send("C", 1.2); send("j", 0.6)
+check(seen("Granted scopes (16)") and seen("s Details") and not seen("view_wiki_edits"), "popup: scopes are summarised, not dumped")
+if os.environ.get("SHOW"): print("\n".join(l.rstrip() for l in screen()))
+send("s", 0.8); check(seen("Issues (3)") and seen("add_issues") and seen("Your Redmine roles"), "scopes: grouped by module, one identifier per line")
+if os.environ.get("SHOW"): print("\n".join(l.rstrip() for l in screen()))
+send("/", 0.3); send("helpdesk", 0.4); check(seen("Other / plugin scopes (1)") and seen("helpdesk_view_tickets") and not seen("add_issues"), "scopes: search; unknown ones are under Other")
+send("\r", 0.3); send("j", 0.3); send("y", 0.6); check(open(clip).read() == "helpdesk_view_tickets", "scopes: y copies the exact name")
+send("\x1b", 0.4); send("\x1b", 0.5); check(seen("Connections") and seen("s Details") and not seen("Your Redmine roles"), "scopes: Esc returns to the same popup row")
+send("\x1b", 0.5)
+# logout, delete, and a new API-key Connection chosen with the arrows
+send("C", 1.0); send("j", 0.4); send("x", 1.2); check(seen("Not logged in") and seen("Logged out of oa"), "popup: x logs out and the status follows")
+send("D", 0.6); check(seen("Delete connection 'oa'"), "popup: D asks first"); send("k", 0.3); send("\r", 0.8); check(seen("Deleted oa") and not seen("○ oa"), "popup: D deletes")
+send("n", 0.6); send("two\r"); send(f"\x15http://127.0.0.1:{port}\r"); send("\x1b[C", 0.4)
+check(seen("‹ API key ›") and not seen("OAuth client ID"), "new connection: the arrows choose API key and the OAuth fields go")
+send("\r"); send("k3y\r", 2.5)
+check(seen("two (Mock User)") and not seen("esc close"), "new connection: save & connect switches and closes the popup")
+# edit: rename keeps the API key for the same Server; another address must not receive it
+send("C", 1.0); send("e", 0.6); check(seen("Edit connection 'two'") and seen(f"127.0.0.1:{port}"), "edit: e opens the filled form")
+send("\x15three\r"); send("\r"); send("\r"); send("\r", 2.5)
+check(seen("three (Mock User)") and not seen("esc close"), "edit: a rename keeps the stored key and reconnects")
+send("C", 1.0); check(seen("● three") and not seen("○ two"), "edit: the old name is gone")
+send("e", 0.6); send("\t"); send(f"\x15http://localhost:{port}\r"); send("\r"); send("\r", 1.0)
+check(seen("type the API key again"), "edit: a stored key is not sent to another address")
+send("\x1b", 0.5); send("\x1b", 0.5)
+check(seen("three (Mock User)"), "edit: cancelling leaves the Connection as it was")
 # new OAuth Connection (ADR-0017): short form, scopes asked for only when the Server does not tell them
 send("C", 0.6); send("n", 0.6)
 form = "\n".join(screen())
+if os.environ.get("SHOW"): print(form)
 check("OAuth client ID" in form and "Scopes (empty" not in form and "API key  " not in form, "oauth form: only name, URL, auth, client ID, secret and redirect")
 send("\x01", 0.4); check("Scopes (empty" in "\n".join(screen()), "oauth form: Ctrl+A shows the advanced fields")
 send("\x01", 0.4)
@@ -258,6 +338,17 @@ check("view_issues log_time" in "\n".join(screen()), "oauth: a list pasted as li
 send("\x1b", 0.5)
 send("Q", 0.5)
 os.waitpid(pid, 0)
+# no Connection yet: the popup over an empty workspace; Esc stays, q quits
+env["REDMINE_TUI_CONFIG_DIR"] = tempfile.mkdtemp()
+out = b""
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(exe, [exe], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0)); ROWS = 40
+pump(1.5); send("\x1b", 0.5)
+check(seen("No connections yet") and seen("q quit") and not seen("esc close"), "no connection: the popup is shown and Esc keeps it")
+send("q", 0.5)
+check(os.waitpid(pid, os.WNOHANG)[0] == pid, "no connection: q quits")
 if os.environ.get("DBG"):
     for m, sn in list(snaps.items())[:int(os.environ.get("DBG"))]: print("=== FAIL:", m); print(sn[:900]); print("[...]"); print(sn[-900:])
 print("FAIL: " + "; ".join(fails) if fails else "smoke OK"); sys.exit(1 if fails else 0)

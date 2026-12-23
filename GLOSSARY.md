@@ -14,6 +14,10 @@ _Avoid_: instance, host, backend
 The saved setup for one Server and the way the user signs in to it; exactly one is the **Active connection** at a time, and every list, search and action runs against it.
 _Avoid_: account, site (and Profile, which is a policy)
 
+**Connection status**:
+What the last check of a Connection found: checking, connected, unauthorized, forbidden, unreachable, server error or not logged in. It says nothing about which Connection is active, and a good status never switches it.
+_Avoid_: health, state, Status (that is an Issue's workflow state)
+
 **Auth mode**:
 How a Connection signs in: **OAuth** (Redmine 6.1+) or **API key** (older Redmine).
 _Avoid_: login type

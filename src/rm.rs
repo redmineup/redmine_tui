@@ -1,7 +1,7 @@
 use crate::auth::{self, Tokens};
 use crate::cfg::{self, Conn};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -38,7 +38,9 @@ enum Cred {
 pub struct Client {
     pub conn: Conn,
     agent: ureq::Agent,
-    cred: RefCell<Cred>,
+    cred: Mutex<Cred>,
+    /// Never refresh tokens that came from the environment (see `keep_env_tokens`).
+    keep_env: bool,
 }
 
 /// HTTPS only; plain http just for a loopback host with `allow_http`.
@@ -95,16 +97,35 @@ impl Client {
             .timeout(Duration::from_secs(25))
             .redirects(0)
             .build();
-        Ok(Client { conn: conn.clone(), agent, cred: RefCell::new(cred) })
+        Ok(Client { conn: conn.clone(), agent, cred: Mutex::new(cred), keep_env: false })
     }
 
     fn base(&self) -> &str {
         self.conn.url.trim_end_matches('/')
     }
 
-    fn refresh(&self) -> Result<(), Err> {
-        let mut c = self.cred.borrow_mut();
-        if let Cred::Oauth { tokens, secret, from } = &mut *c {
+    fn cred(&self) -> MutexGuard<'_, Cred> {
+        self.cred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replaces the access token `old`. The lock is held over the request, so concurrent reads refresh once: Redmine
+    /// revokes a refresh token when it is used.
+    fn refresh(&self, old: &str) -> Result<(), Err> {
+        let mut c = self.cred();
+        if let Cred::Oauth { tokens, secret, from } = &mut *c && tokens.access == old {
+            if self.keep_env && matches!(from, cfg::Source::Env(_)) {
+                return Err(Err::Auth("the token from the environment has expired".into()));
+            }
+            // Every Client of this process takes its turn here, and another may have refreshed the stored tokens already.
+            static TURN: Mutex<()> = Mutex::new(());
+            let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            if *from == cfg::Source::Keyring
+                && let Some(t) = cfg::credential(&self.conn.name, "tokens").and_then(|(t, _)| auth::parse_tokens(&t))
+                && t.access != old
+            {
+                *tokens = t;
+                return Ok(());
+            }
             let n = auth::refresh(&self.conn, secret.as_deref(), tokens).map_err(|e| Err::Auth(format!("{e}; run 'auth login' to log in again")))?;
             match from {
                 cfg::Source::Keyring => {
@@ -119,20 +140,34 @@ impl Client {
         Ok(())
     }
 
-    fn fresh(&self) -> Result<(), Err> {
-        let due = matches!(&*self.cred.borrow(), Cred::Oauth { tokens, .. } if tokens.expires_at != 0 && cfg::now() + 60 > tokens.expires_at);
-        if due { self.refresh() } else { Ok(()) }
+    /// For a background check: a refreshed environment token could not be saved and would break the one in use.
+    pub fn keep_env_tokens(&mut self) {
+        self.keep_env = true;
     }
 
-    fn with_auth(&self, r: ureq::Request) -> ureq::Request {
-        match &*self.cred.borrow() {
-            Cred::Key(k) => r.set("X-Redmine-API-Key", k),
-            Cred::Oauth { tokens, .. } => r.set("Authorization", &format!("Bearer {}", tokens.access)),
+    /// Whether the Server answers at all: one request without credentials.
+    pub fn reach(&self) -> Result<(), Err> {
+        match self.agent.get(&format!("{}/users/current.json", self.base())).call() {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::Status(c, r)) => Err(Err::Http(c, err_text(r))),
+            Err(ureq::Error::Transport(t)) => Err(Err::Net(t.to_string())),
         }
     }
 
-    fn is_oauth(&self) -> bool {
-        matches!(&*self.cred.borrow(), Cred::Oauth { .. })
+    fn fresh(&self) -> Result<(), Err> {
+        let due = match &*self.cred() {
+            Cred::Oauth { tokens, .. } if tokens.expires_at != 0 && cfg::now() + 60 > tokens.expires_at => Some(tokens.access.clone()),
+            _ => None,
+        };
+        due.map_or(Ok(()), |old| self.refresh(&old))
+    }
+
+    /// Signs `r`; also returns the OAuth access token it used.
+    fn with_auth(&self, r: ureq::Request) -> (ureq::Request, Option<String>) {
+        match &*self.cred() {
+            Cred::Key(k) => (r.set("X-Redmine-API-Key", k), None),
+            Cred::Oauth { tokens, .. } => (r.set("Authorization", &format!("Bearer {}", tokens.access)), Some(tokens.access.clone())),
+        }
     }
 
     fn send(&self, method: &str, url: &str, q: &[(&str, String)], body: Body) -> Result<ureq::Response, Err> {
@@ -142,7 +177,8 @@ impl Client {
     fn send_as(&self, method: &str, url: &str, q: &[(&str, String)], body: Body, accept: &str, timeout: Option<Duration>) -> Result<ureq::Response, Err> {
         for attempt in 0..2 {
             self.fresh()?;
-            let mut r = self.with_auth(self.agent.request(method, url)).set("Accept", accept);
+            let (r, token) = self.with_auth(self.agent.request(method, url));
+            let mut r = r.set("Accept", accept);
             if let Some(t) = timeout {
                 r = r.timeout(t);
             }
@@ -159,7 +195,7 @@ impl Client {
             };
             match res {
                 Ok(x) => return Ok(x),
-                Err(ureq::Error::Status(401, _)) if attempt == 0 && self.is_oauth() => self.refresh()?, // 401: not processed, safe to retry
+                Err(ureq::Error::Status(401, _)) if attempt == 0 && token.is_some() => self.refresh(token.as_deref().unwrap_or(""))?, // 401: not processed, safe to retry
                 Err(ureq::Error::Status(c, resp)) => return Err(Err::Http(c, err_text(resp))),
                 Err(ureq::Error::Transport(t)) => {
                     use ureq::ErrorKind::*;
@@ -192,18 +228,6 @@ impl Client {
     pub fn delete(&self, path: &str) -> Result<Value, Err> {
         self.json("DELETE", path, &[], Body::None)
     }
-    /// Only follows URLs on the configured host, so credentials never go elsewhere.
-    pub fn download(&self, url: &str, dest: &std::path::Path) -> Result<u64, Err> {
-        let (a, b) = (url::Url::parse(url).ok(), url::Url::parse(&self.conn.url).ok());
-        match (a, b) {
-            (Some(a), Some(b)) if a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default() => {}
-            _ => return Err(Err::Net("attachment URL is on a different host; refusing to send credentials".into())),
-        }
-        let r = self.send("GET", url, &[], Body::None)?;
-        let mut f = std::fs::File::create(dest).map_err(|e| Err::Net(e.to_string()))?;
-        std::io::copy(&mut r.into_reader(), &mut f).map_err(|e| Err::Net(e.to_string()))
-    }
-
     /// Streams `path` (on the configured Server) into `out`. Credentials go only to the configured origin: a redirect
     /// within it is followed (at most 3 hops), a redirect anywhere else is refused before any request is made to it.
     pub fn stream(&self, path: &str, out: &mut dyn std::io::Write) -> Result<u64, Err> {
@@ -297,4 +321,36 @@ fn err_text(r: ureq::Response) -> String {
             return clean(&a.iter().map(|e| e.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("; "));
         }
     if t.trim_start().starts_with('<') { String::new() } else { clean(&t.chars().take(200).collect::<String>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_download_by_id_signs_the_request_for_either_auth_mode() {
+        let oauth = Cred::Oauth {
+            tokens: auth::parse_tokens("tok").unwrap(),
+            secret: None,
+            from: cfg::Source::Env("T".into()),
+        };
+        for (cred, header) in [(Cred::Key("key1".into()), "X-Redmine-API-Key: key1"), (oauth, "Authorization: Bearer tok")] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut c = l.accept().unwrap().0;
+                let mut buf = [0; 4096];
+                let n = c.read(&mut buf).unwrap();
+                c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            });
+            let conn: Conn = toml::from_str(&format!("name = \"c\"\nurl = \"{url}\"\nauth = \"x\"\nallow_http = true\n")).unwrap();
+            let client = Client { conn, agent: ureq::AgentBuilder::new().redirects(0).build(), cred: Mutex::new(cred), keep_env: false };
+            let mut out = vec![];
+            assert_eq!(client.stream("/attachments/download/31", &mut out).unwrap(), 3);
+            let req = server.join().unwrap();
+            assert!(req.starts_with("GET /attachments/download/31 ") && req.contains(header), "{req}");
+        }
+    }
 }
