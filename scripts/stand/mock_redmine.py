@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Mock Redmine for smoke.py and the scripts/stand/*.sh stands. Run directly: prints PORT=<n> and serves until killed."""
+import time
 import json, os, re, socketserver, threading, urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = os.environ.get("MOCK_API_KEY", "k3y")  # per-instance credentials and label let tests run two distinct Servers
 LABEL = os.environ.get("MOCK_LABEL", "")
@@ -489,12 +490,22 @@ def agile_route(h, method, p, q, b, qm=None):
     return False
 # --- end agile ---
 
+DELAY = {}
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send(self, code, obj=None):
         b = json.dumps(obj).encode() if obj is not None else b""
         self.send_response(code); self.send_header("Content-Length", str(len(b))); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
+        if self.path.startswith("/__delay"):  # stand-only: GETs of `path` take `s` seconds, then `status` if given
+            d = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
+            DELAY.pop(d["path"], None) if float(d.get("s", 0)) == 0 and "status" not in d else DELAY.update({d["path"]: (float(d.get("s", 0)), int(d.get("status", 0)))})
+            return self.send(200, {})
+        if urllib.parse.urlparse(self.path).path in DELAY:
+            secs, status = DELAY[urllib.parse.urlparse(self.path).path]
+            time.sleep(secs)
+            if status: return self.send(status, {"errors": ["mock failure"]})
         if self.path == "/__log": return self.send(200, {"writes": [[m, p] for m, p, _ in LOG]})  # stand-only: lets scripts count writes
         if self.path == "/__bodies": return self.send(200, {"writes": [[m, p, b] for m, p, b in LOG]})  # stand-only: write bodies
         if self.path.startswith("/__set_redirect"): REDIRECT["to"] = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query)).get("to"); return self.send(200, {})  # stand-only: where attachment 33 redirects to
@@ -807,7 +818,8 @@ class H(BaseHTTPRequestHandler):
     def close_connection_without_reply(self):
         self.close_connection = True; self.connection.shutdown(2)
 
-class Server(HTTPServer):
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
     def server_bind(self):
         """HTTPServer asks DNS for the host name here, which takes many seconds on a macOS CI runner."""
         socketserver.TCPServer.server_bind(self)

@@ -5,6 +5,7 @@ use crate::context::{self, CtxItem, Note};
 use crate::rich::{self, Fmt};
 use crate::screens::{self, Data, MoveReq, ScopeDecl, ScopeSel, ScreenDecl};
 use crate::attachments::{self, safe_name};
+use crate::jobs::{Jobs, Slot};
 use crate::rm::{s, Client, Err};
 use crate::select::{self, Sel};
 use crate::store::{Assoc, Store};
@@ -285,6 +286,18 @@ pub struct Detail {
     pub scroll: u16,
     pub updated: String,
     pub link_sel: Option<usize>,
+    /// Only what the issue list carries: the full Issue is still on its way, or did not arrive.
+    pub partial: bool,
+}
+
+/// What a finished background read does to the App.
+type Apply = Box<dyn FnOnce(&mut App) + Send>;
+
+/// A download in progress.
+pub struct Download {
+    pub name: String,
+    path: std::path::PathBuf,
+    size: Option<u64>,
 }
 
 /// A Screen being shown: loaded on a background thread (dropping `rx` abandons the answer), selection on a Board.
@@ -322,7 +335,7 @@ struct Oauth {
 pub struct App {
     pub cfg: Cfg,
     pub store: Option<Store>,
-    pub client: Option<Client>,
+    pub client: Option<Arc<Client>>,
     pub user: String,
     pub view: View,
     pub modal: Modal,
@@ -339,6 +352,16 @@ pub struct App {
     card_drag: Option<(usize, usize)>,
     pub msg: (String, bool),
     pub busy: Option<String>,
+    jobs: Jobs<Apply>,
+    /// The issue whose full copy is being waited for (debouncing or in flight).
+    wanted: Option<i64>,
+    /// Which list the pane should step into once the next page arrives.
+    step_after: Option<i32>,
+    /// Y on an issue that is not loaded yet: copy its Context when it arrives.
+    copy_after: Option<i64>,
+    picking: String,
+    connecting: String,
+    pub download: Option<Download>,
     pub expanded: Option<bool>,
     /// Running inside a Herdr pane (see herdr_env); gates every agent feature.
     pub herdr: bool,
@@ -443,6 +466,35 @@ fn issue_params(f: &Filters, sort: String) -> Vec<(String, String)> {
     q
 }
 
+fn enums(c: &Client, path: &str, key: &str) -> Vec<(i64, String)> {
+    c.get(path, &[]).ok().map(|v| v[key].as_array().cloned().unwrap_or_default().iter().map(|x| (x["id"].as_i64().unwrap_or(0), s(&x["name"]))).collect()).unwrap_or_default()
+}
+
+/// Every row of a paged list, up to a generous ceiling.
+fn all_pages(c: &Client, path: &str, key: &str) -> Result<Vec<Value>, String> {
+    let mut all = vec![];
+    while all.len() < 20000 {
+        let (rows, total) = c.list(path, key, &[], all.len(), 100).map_err(|e| e.to_string())?;
+        let done = rows.is_empty();
+        all.extend(rows);
+        if done || all.len() >= total {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+fn get_detail(c: &Client, id: i64) -> Result<Value, String> {
+    let v = c.get(&format!("/issues/{id}.json"), &[("include", "journals,relations,children,attachments,allowed_statuses".into())]).map_err(|e| e.to_string())?;
+    Ok(v["issue"].clone())
+}
+
+fn make_detail(id: i64, issue: Value) -> Detail {
+    let notes = context::notes(&issue);
+    let updated = s(&issue["updated_on"]);
+    Detail { id, issue, notes, tab: 0, scroll: 0, updated, link_sel: None, partial: false }
+}
+
 fn contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
@@ -485,6 +537,13 @@ impl App {
             card_drag: None,
             msg: (err.clone(), !err.is_empty()),
             busy: None,
+            jobs: Jobs::default(),
+            wanted: None,
+            step_after: None,
+            copy_after: None,
+            picking: String::new(),
+            connecting: String::new(),
+            download: None,
             expanded: None,
             herdr,
             live: vec![],
@@ -597,6 +656,9 @@ impl App {
                 self.poll_oauth();
                 self.dirty = true;
             }
+            if self.poll_jobs() {
+                self.dirty = true;
+            }
             if self.poll_screen() {
                 self.dirty = true;
             }
@@ -605,6 +667,8 @@ impl App {
                     self.pending = None;
                     if self.cur_id() == Some(id) && matches!(self.modal, Modal::None) {
                         self.load_detail(id, true, false);
+                    } else if self.wanted == Some(id) {
+                        self.wanted = None;
                     }
                     self.dirty = true;
                 }
@@ -618,7 +682,58 @@ impl App {
                 self.dirty = true; // after the handler: busy() redraws inside it and clears the flag
             }
         }
+        if let Some(d) = self.download.take() {
+            let _ = std::fs::remove_file(d.path); // quitting stops the transfer: no half file stays behind
+        }
         let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste, event::DisableMouseCapture);
+    }
+
+    // ---------- background reads ----------
+
+    /// Applies what arrived; true when the screen needs drawing.
+    fn poll_jobs(&mut self) -> bool {
+        let done = self.jobs.poll();
+        let any = !done.is_empty();
+        for apply in done {
+            apply(self);
+            self.follow();
+        }
+        any || self.download.is_some()
+    }
+
+    /// Runs `work` with the active Connection's client off the UI thread, then `done` back on it.
+    fn read<T: Send + 'static>(&mut self, slot: Slot, work: impl FnOnce(&Client) -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
+        let Some(c) = self.client.clone() else { return };
+        self.jobs.spawn(slot, move || {
+            let r = work(&c);
+            Box::new(move |app: &mut App| done(app, r)) as Apply
+        });
+    }
+
+    /// Loads the choices of a picker; `open` shows it unless another dialog came up meanwhile.
+    fn pick_later<T: Send + 'static>(&mut self, what: &str, work: impl FnOnce(&Client) -> T + Send + 'static, open: impl FnOnce(&mut App, T) + Send + 'static) {
+        self.picking = what.to_string();
+        self.read(Slot::Picker, work, |app, r| {
+            if matches!(app.modal, Modal::None) {
+                open(app, r);
+            }
+        });
+    }
+
+    /// What the header says about reads in progress.
+    pub fn loading(&self) -> Option<String> {
+        if let Some(d) = &self.download {
+            let got = std::fs::metadata(&d.path).map(|m| m.len()).unwrap_or(0);
+            let done = d.size.filter(|n| *n > 0).map_or_else(|| format!("{got} bytes"), |n| format!("{}%", got * 100 / n));
+            return Some(format!("Downloading {} {done}", d.name));
+        }
+        if self.jobs.active(Slot::Connect) {
+            return Some(format!("Connecting to {}…", self.connecting));
+        }
+        if self.jobs.active(Slot::Picker) {
+            return Some(format!("{} (Esc cancels)", self.picking));
+        }
+        self.jobs.active(Slot::List).then(|| "Loading issues…".to_string())
     }
 
     // ---------- connections / auth ----------
@@ -641,40 +756,66 @@ impl App {
     }
 
     fn activate(&mut self, name: &str) {
-        let Some(conn) = self.cfg.conn(name).cloned() else { return };
-        self.busy(&format!("Connecting to {}…", conn.name));
-        let r = Client::new(&conn).and_then(|c| c.get("/users/current.json", &[]).map_err(|e| e.to_string()).map(|u| (c, u)));
-        self.busy = None;
-        match r {
-            Ok((c, u)) => {
-                self.user = format!("{} {}", s(&u["user"]["firstname"]), s(&u["user"]["lastname"])).trim().to_string();
-                self.client = Some(c);
-                self.cfg.active = name.to_string();
-                self.save_cfg();
-                self.statuses = self.enums("/issue_statuses.json", "issue_statuses");
-                self.priorities = self.enums("/enumerations/issue_priorities.json", "issue_priorities");
-                self.detail = None;
-                self.projects = None;
-                self.filters = Filters::default();
-                self.issues.offset = 0;
-                self.view = View::Issues;
-                self.ok(format!("Connected to {} as {}", name, self.user));
-                self.load_issues();
-            }
-            Err(e) => {
-                self.client = None;
-                self.view = View::Conns;
-                self.fail(format!("{name}: {e}"));
-            }
-        }
+        self.activate_then(name, None);
     }
 
-    fn enums(&self, path: &str, key: &str) -> Vec<(i64, String)> {
-        self.client
-            .as_ref()
-            .and_then(|c| c.get(path, &[]).ok())
-            .map(|v| v[key].as_array().cloned().unwrap_or_default().iter().map(|x| (x["id"].as_i64().unwrap_or(0), s(&x["name"]))).collect())
-            .unwrap_or_default()
+    /// Connects in the background. Until it works, and if it does not, the current Connection stays as it is.
+    fn activate_then(&mut self, name: &str, warn: Option<String>) {
+        let Some(conn) = self.cfg.conn(name).cloned() else { return };
+        self.connecting = conn.name.clone();
+        let name = name.to_string();
+        self.jobs.spawn(Slot::Connect, move || {
+            let r = Client::new(&conn).and_then(|c| {
+                let u = c.get("/users/current.json", &[]).map_err(|e| e.to_string())?;
+                let statuses = enums(&c, "/issue_statuses.json", "issue_statuses");
+                let priorities = enums(&c, "/enumerations/issue_priorities.json", "issue_priorities");
+                Ok((c, u, statuses, priorities))
+            });
+            Box::new(move |app: &mut App| match r {
+                Ok((c, u, statuses, priorities)) => {
+                    app.disconnect();
+                    app.user = format!("{} {}", s(&u["user"]["firstname"]), s(&u["user"]["lastname"])).trim().to_string();
+                    app.client = Some(Arc::new(c));
+                    app.cfg.active = name.clone();
+                    app.save_cfg();
+                    app.statuses = statuses;
+                    app.priorities = priorities;
+                    app.filters = Filters::default();
+                    app.issues.offset = 0;
+                    app.view = View::Issues;
+                    app.ok(format!("Connected to {} as {}", name, app.user));
+                    if let Some(w) = warn {
+                        app.fail(w);
+                    }
+                    app.load_issues();
+                }
+                Err(e) => app.fail(format!("{name}: {e}")),
+            }) as Apply
+        });
+    }
+
+    /// Forgets the current Server: its client and everything read through it.
+    fn disconnect(&mut self) {
+        for slot in [Slot::List, Slot::Detail, Slot::Picker] {
+            self.jobs.cancel(slot);
+        }
+        self.client = None;
+        self.detail = None;
+        self.detail_err = None;
+        self.projects = None;
+        self.scr = None;
+        self.dcache.clear();
+        self.nav.clear();
+        self.pending = None;
+        self.wanted = None;
+        self.step_after = None;
+        self.copy_after = None;
+        self.pinned_for = None;
+        self.issues.items.clear();
+        self.issues.rows.clear();
+        self.issues.total = 0;
+        self.issues.sel = 0;
+        self.issues.stale = false;
     }
 
     fn start_login(&mut self, name: &str) {
@@ -788,11 +929,9 @@ impl App {
                             self.cfg.save()
                         });
                         self.refresh_creds();
-                        self.activate(&name);
+                        self.activate_then(&name, t.admin_warning().map(String::from));
                         if let Err(e) = saved {
                             self.fail(e);
-                        } else if let Some(w) = t.admin_warning().filter(|_| self.client.is_some()) {
-                            self.fail(w);
                         }
                     }
                     Err(e) => self.fail(format!("cannot store token in OS credential store: {e}")),
@@ -877,18 +1016,25 @@ impl App {
         if self.client.is_none() {
             return;
         }
-        let keep = self.cur_id();
-        self.busy("Loading issues…");
-        let f = self.filters.clone();
         let (off, lim) = (self.issues.offset, self.page_size());
         self.loaded_ps = lim;
-        let c = self.client.as_ref().unwrap();
-        let owned = issue_params(&f, self.sort_param());
-        let q: Vec<(&str, String)> = owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let r = c.list("/issues.json", "issues", &q, off, lim);
-        self.busy = None;
+        self.step_after = None;
+        let q = issue_params(&self.filters, self.sort_param());
+        self.read(
+            Slot::List,
+            move |c| {
+                let q: Vec<(&str, String)> = q.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                c.list("/issues.json", "issues", &q, off, lim)
+            },
+            |app, r| app.show_issues(r),
+        );
+    }
+
+    fn show_issues(&mut self, r: Result<(Vec<Value>, usize), Err>) {
+        let step = self.step_after.take();
         match r {
             Ok((items, total)) => {
+                let keep = self.cur_id();
                 self.issues.items = items;
                 self.issues.total = total;
                 self.issues.stale = false;
@@ -898,11 +1044,20 @@ impl App {
                     && let Some(p) = self.issues.rows.iter().position(|r| matches!(r, RowKind::Issue(i) if self.issues.items[*i]["id"].as_i64() == Some(id))) {
                         self.issues.sel = p;
                     }
-                self.msg = (String::new(), false);
+                self.detail_err = None;
+                if self.msg.0.starts_with("Refresh failed") {
+                    self.msg = (String::new(), false);
+                }
+                if let Some(dir) = step {
+                    let is_issue = |r: &RowKind| matches!(r, RowKind::Issue(_));
+                    let p = if dir > 0 { self.issues.rows.iter().position(is_issue) } else { self.issues.rows.iter().rposition(is_issue) };
+                    self.issues.sel = p.unwrap_or(0);
+                    self.show_selected();
+                }
             }
             Err(e) => {
                 self.issues.stale = true;
-                self.fail(format!("Refresh failed, showing previous data: {e}"));
+                self.fail(format!("Refresh failed, showing previous data (r retries): {e}"));
             }
         }
     }
@@ -963,27 +1118,53 @@ impl App {
         }
         if i >= 0 && i < n {
             self.issues.sel = i as usize;
-        } else {
+            self.show_selected();
+        } else if !self.jobs.active(Slot::List) {
             let before = self.issues.offset;
             self.goto_page(dir);
             if self.issues.offset == before {
                 return self.ok(if dir > 0 { "Last issue" } else { "First issue" });
             }
-            let is_issue = |r: &RowKind| matches!(r, RowKind::Issue(_));
-            let p = if dir > 0 { self.issues.rows.iter().position(is_issue) } else { self.issues.rows.iter().rposition(is_issue) };
-            self.issues.sel = p.unwrap_or(0);
+            self.step_after = Some(dir);
         }
+    }
+
+    /// The pane moved to another row of the list: cache first, else the list's summary and a load.
+    fn show_selected(&mut self) {
         self.pending = None;
-        if let Some(id) = self.cur_id() {
-            let upd = self.cur_issue().map(|i| s(&i["updated_on"])).unwrap_or_default();
-            match self.dcache.get(&id).filter(|d| d.updated == upd).cloned() {
-                Some(d) => {
-                    let tab = self.detail.as_ref().map(|x| x.tab).unwrap_or(0);
-                    self.detail = Some(Detail { tab, scroll: 0, ..d });
-                }
-                None => self.load_detail(id, true, false),
-            }
+        let Some(id) = self.cur_id() else { return };
+        match self.cached(id) {
+            Some(d) => self.show_cached(d),
+            None => self.load_detail(id, true, false),
         }
+    }
+
+    /// The cached Issue, unless the list shows it has changed since.
+    fn cached(&self, id: i64) -> Option<Detail> {
+        let upd = self.cur_issue().map(|i| s(&i["updated_on"])).unwrap_or_default();
+        self.dcache.get(&id).filter(|d| d.updated == upd).cloned()
+    }
+
+    fn show_cached(&mut self, d: Detail) {
+        let tab = self.detail.as_ref().map(|x| x.tab).unwrap_or(0);
+        self.detail = Some(Detail { tab, scroll: 0, link_sel: None, ..d });
+        self.wanted = None;
+        self.pending = None;
+        self.jobs.cancel(Slot::Detail);
+    }
+
+    /// Puts `id` in the pane at once, from the cache or from its list row; false when neither knows it.
+    fn show_known(&mut self, id: i64, keep_tab: bool) -> bool {
+        if self.detail.as_ref().is_some_and(|d| d.id == id) {
+            return true;
+        }
+        let row = self.issues.items.iter().find(|i| i["id"].as_i64() == Some(id)).cloned();
+        let Some(d) = self.dcache.get(&id).cloned().or_else(|| row.map(|issue| Detail { id, issue, notes: vec![], tab: 0, scroll: 0, updated: String::new(), link_sel: None, partial: true })) else {
+            return false;
+        };
+        let tab = self.detail.as_ref().filter(|_| keep_tab).map(|x| x.tab).unwrap_or(0);
+        self.detail = Some(Detail { tab, scroll: 0, link_sel: None, ..d });
+        true
     }
 
     fn clear_chip(&mut self, c: &Chip) {
@@ -1046,60 +1227,31 @@ impl App {
     }
 
     fn pick_queries(&mut self) {
-        self.busy("Loading queries…");
-        let mut all = vec![];
-        let mut err = None;
-        for page in 0..10 {
-            match self.client.as_ref().map(|c| c.list("/queries.json", "queries", &[], page * 100, 100)) {
-                Some(Ok((q, total))) => {
-                    all.extend(q);
-                    if all.len() >= total {
-                        break;
-                    }
-                }
-                Some(Err(e)) => {
-                    err = Some(e.to_string());
-                    break;
-                }
-                None => return,
-            }
-        }
-        self.busy = None;
-        match err {
-            Some(e) => self.fail(format!("Cannot load queries: {e}")),
-            None if all.is_empty() => self.fail("No saved queries visible to you"),
-            None => {
+        self.pick_later("Loading queries…", |c| all_pages(c, "/queries.json", "queries"), |app, r| match r {
+            Err(e) => app.fail(format!("Cannot load queries: {e}")),
+            Ok(all) if all.is_empty() => app.fail("No saved queries visible to you"),
+            Ok(all) => {
                 let items = all.iter().map(|x| (format!("{}{}", s(&x["name"]), if x["is_public"].as_bool() == Some(false) { "  (private)" } else { "" }), format!("{}|{}", x["id"], x["project_id"].as_i64().map(|p| p.to_string()).unwrap_or_default()))).collect();
-                self.modal = Modal::Pick(Pick::new("Saved queries", items, PickKind::Query));
+                app.modal = Modal::Pick(Pick::new("Saved queries", items, PickKind::Query));
             }
-        }
+        });
     }
 
     fn pick_project(&mut self) {
-        let conn = self.cfg.active.clone();
-        if self.projects.as_ref().map(|p| p.0 != conn).unwrap_or(true) {
-            let mut all: Vec<(i64, String, String, Option<i64>)> = vec![];
-            let mut total = usize::MAX;
-            while all.len() < total && all.len() < 20000 {
-                self.busy(&format!("Loading projects {}{}…", all.len(), if total == usize::MAX { String::new() } else { format!("/{total}") }));
-                match self.client.as_ref().map(|c| c.list("/projects.json", "projects", &[], all.len(), 100)) {
-                    Some(Ok((p, t))) => {
-                        total = t;
-                        if p.is_empty() {
-                            break;
-                        }
-                        all.extend(p.iter().map(|x| (x["id"].as_i64().unwrap_or(0), s(&x["name"]), s(&x["identifier"]), x["parent"]["id"].as_i64())));
-                    }
-                    Some(Err(e)) => {
-                        self.busy = None;
-                        return self.fail(format!("Cannot load projects: {e}"));
-                    }
-                    None => return,
-                }
-            }
-            self.busy = None;
-            self.projects = Some((conn, all));
+        if self.projects.as_ref().is_some_and(|p| p.0 == self.cfg.active) {
+            return self.show_tree();
         }
+        let conn = self.cfg.active.clone();
+        self.pick_later("Loading projects…", |c| all_pages(c, "/projects.json", "projects"), |app, r| match r {
+            Err(e) => app.fail(format!("Cannot load projects: {e}")),
+            Ok(all) => {
+                app.projects = Some((conn, all.iter().map(|x| (x["id"].as_i64().unwrap_or(0), s(&x["name"]), s(&x["identifier"]), x["parent"]["id"].as_i64())).collect()));
+                app.show_tree();
+            }
+        });
+    }
+
+    fn show_tree(&mut self) {
         let raw = self.projects.as_ref().map(|p| p.1.clone()).unwrap_or_default();
         let mut t = Tree::new(raw);
         if let Some((id, _)) = &self.filters.project {
@@ -1121,44 +1273,116 @@ impl App {
         self.load_detail(id, keep_tab, true);
     }
 
-    /// Loads the full issue. `focus` moves keyboard focus to the detail pane; without it the pane just follows the list (Jira style).
+    /// Loads the full issue in the background. `focus` moves keyboard focus to the detail pane; without it the pane
+    /// just follows the list (Jira style). The pane shows what is already known of the issue meanwhile.
     pub fn load_detail(&mut self, id: i64, keep_tab: bool, focus: bool) {
+        self.fetch_detail(id, keep_tab, focus, None);
+    }
+
+    /// `from` is the issue a Link was followed from: it joins the Trail once the linked one can be shown.
+    fn fetch_detail(&mut self, id: i64, keep_tab: bool, focus: bool, from: Option<i64>) {
         if self.client.is_none() {
             return;
         }
-        if focus {
-            self.busy(&format!("Loading #{id}…"));
+        if focus && self.cur_id() != Some(id) {
+            self.pinned_for = self.cur_id(); // an issue that is not the selected row stays until the selection moves
         }
-        let Some(c) = self.client.as_ref() else { return };
-        let r = c.get(&format!("/issues/{id}.json"), &[("include", "journals,relations,children,attachments,allowed_statuses".into())]);
-        let v = match r {
-            Ok(v) => v,
-            Err(e) => {
-                self.busy = None;
-                self.detail_err = Some((id, e.to_string()));
-                return self.fail(format!("Cannot open #{id}: {e}"));
-            }
-        };
-        self.busy = None;
+        self.wanted = Some(id);
+        self.pending = None;
         self.detail_err = None;
-        let issue = v["issue"].clone();
-        let notes = context::notes(&issue);
-        let (tab, scroll) = match (&self.detail, keep_tab) {
-            (Some(d), true) if d.id == id => (d.tab, d.scroll),
-            (Some(d), true) => (d.tab, 0), // another issue: stay on the same section
-            _ => (0, 0),
-        };
-        let updated = s(&issue["updated_on"]);
-        let d = Detail { id, issue, notes, tab, scroll, updated, link_sel: None };
-        self.dcache.insert(id, d.clone());
+        let tab = self.detail.as_ref().filter(|_| keep_tab).map(|d| d.tab);
+        let known = self.show_known(id, keep_tab);
+        if known {
+            self.nav.extend(from);
+            if focus {
+                self.view = View::Detail;
+            }
+        }
+        let view = self.view.clone();
+        self.read(Slot::Detail, move |c| get_detail(c, id), move |app, r| {
+            let wanted = app.wanted == Some(id);
+            match r {
+                Ok(issue) => {
+                    let mut d = make_detail(id, issue);
+                    app.cache(d.clone());
+                    if !wanted {
+                        return;
+                    }
+                    match &app.detail {
+                        Some(x) if x.id == id => (d.tab, d.scroll) = (x.tab, x.scroll),
+                        _ => d.tab = tab.unwrap_or(0),
+                    }
+                    app.wanted = None;
+                    // Under a dialog the copy the user decided on stays, so that the Write finds the Conflict.
+                    if matches!(app.modal, Modal::None) || !app.detail.as_ref().is_some_and(|x| x.id == id && !x.partial) {
+                        app.detail = Some(d);
+                    }
+                    if !known {
+                        app.nav.extend(from);
+                        if focus && app.view == view && matches!(app.modal, Modal::None) {
+                            app.view = View::Detail;
+                        }
+                    }
+                    if app.copy_after.take() == Some(id) {
+                        app.copy_ctx(id, None);
+                    }
+                }
+                Err(e) if wanted => {
+                    app.wanted = None;
+                    app.copy_after = None;
+                    if from.is_some() && !known {
+                        app.pinned_for = None;
+                    }
+                    app.detail_err = Some((id, e.clone()));
+                    app.fail(format!("Cannot open #{id}: {e}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn cache(&mut self, d: Detail) {
+        if self.dcache.get(&d.id).is_some_and(|old| old.updated > d.updated) {
+            return; // a write reloaded it while this read was on its way
+        }
         if self.dcache.len() > 60 {
-            self.dcache.retain(|k, _| *k == id);
-            self.dcache.insert(id, d.clone());
+            self.dcache.clear();
         }
-        self.detail = Some(d);
-        if focus {
-            self.view = View::Detail;
+        self.dcache.insert(d.id, d);
+    }
+
+    /// The reload a Write waits for: blocking, so writes stay in order and are reported from the Server's copy.
+    fn reload_now(&mut self, id: i64) {
+        self.busy("Reloading from the server…");
+        let r = self.client.as_ref().map(|c| get_detail(c, id));
+        self.busy = None;
+        self.wanted = None;
+        match r {
+            Some(Ok(issue)) => {
+                let mut d = make_detail(id, issue);
+                self.cache(d.clone());
+                if let Some(x) = self.detail.as_ref().filter(|x| x.id == id) {
+                    (d.tab, d.scroll) = (x.tab, x.scroll);
+                    self.detail = Some(d);
+                }
+                self.detail_err = None;
+            }
+            Some(Err(e)) => {
+                self.dcache.remove(&id);
+                self.fail(format!("Cannot reload #{id}: {e}"));
+            }
+            None => {}
         }
+    }
+
+    /// True, with a message, while the pane shows only the list's summary of an issue: nothing may be changed from that.
+    fn not_loaded(&mut self) -> bool {
+        let Some(id) = self.detail.as_ref().filter(|d| d.partial).map(|d| d.id) else { return false };
+        match &self.detail_err {
+            Some((e, m)) if *e == id => self.fail(format!("#{id} is not loaded (r retries): {m}")),
+            _ => self.ok(format!("Loading #{id}…")),
+        }
+        true
     }
 
     /// Jira-style: the detail pane follows the selected row (cache first, then a debounced load).
@@ -1171,17 +1395,21 @@ impl App {
             return; // a linked issue is open; moving the selection releases it
         }
         self.pinned_for = None;
-        if self.detail.as_ref().map(|d| d.id) == Some(id) || self.detail_err.as_ref().map(|e| e.0) == Some(id) {
+        if self.wanted == Some(id) {
+            return;
+        }
+        if self.detail.as_ref().is_some_and(|d| d.id == id && !d.partial) || self.detail_err.as_ref().map(|e| e.0) == Some(id) {
+            self.wanted = None;
             self.pending = None;
             return;
         }
-        let upd = self.cur_issue().map(|i| s(&i["updated_on"])).unwrap_or_default();
-        if let Some(d) = self.dcache.get(&id).filter(|d| d.updated == upd).cloned() {
-            let tab = self.detail.as_ref().map(|x| x.tab).unwrap_or(0);
-            self.detail = Some(Detail { tab, scroll: 0, link_sel: None, ..d });
-            self.pending = None;
-        } else if self.pending.map(|p| p.1) != Some(id) {
-            self.pending = Some((Instant::now(), id));
+        match self.cached(id) {
+            Some(d) => self.show_cached(d),
+            None => {
+                self.show_known(id, true);
+                self.wanted = Some(id);
+                self.pending = Some((Instant::now(), id));
+            }
         }
     }
 
@@ -1194,7 +1422,7 @@ impl App {
         self.busy = None;
         match r {
             Some(Ok(v)) if s(&v["issue"]["updated_on"]) != loaded => {
-                self.open_issue(id, true);
+                self.reload_now(id);
                 self.fail("⚠ Issue changed on the server since you loaded it. Reloaded — review and repeat the change.");
                 true
             }
@@ -1208,7 +1436,7 @@ impl App {
 
     fn write_issue(&mut self, fields: Value, what: &str) -> bool {
         let Some(id) = self.detail.as_ref().map(|d| d.id) else { return false };
-        if self.stale() {
+        if self.not_loaded() || self.stale() {
             return false;
         }
         self.busy(&format!("Saving {what}…"));
@@ -1216,12 +1444,12 @@ impl App {
         self.busy = None;
         match r {
             Some(Ok(_)) => {
-                self.open_issue(id, true);
+                self.reload_now(id);
                 self.ok(format!("✓ {what} saved and reloaded from server"));
                 true
             }
             Some(Err(Err::Ambiguous(e))) => {
-                self.open_issue(id, true);
+                self.reload_now(id);
                 self.fail(format!("⚠ {what}: no answer ({e}). Issue reloaded — verify before repeating."));
                 false
             }
@@ -1395,11 +1623,9 @@ impl App {
                         if let Some(id) = self.cur_id() {
                             let line = format!("#{id} {}", self.cur_issue().map(|i| s(&i["subject"])).unwrap_or_default());
                             self.open_issue(id, false);
-                            if self.detail_err.is_none() {
-                                match agent::copy(&line) {
-                                    Ok(()) => self.ok(format!("Copied {line}")),
-                                    Err(e) => self.fail(format!("Cannot copy #{id}: {e}")),
-                                }
+                            match agent::copy(&line) {
+                                Ok(()) => self.ok(format!("Copied {line}")),
+                                Err(e) => self.fail(format!("Cannot copy #{id}: {e}")),
                             }
                         }
                     }
@@ -1530,6 +1756,10 @@ impl App {
         if !matches!(self.modal, Modal::None) {
             return self.key_modal(k);
         }
+        if k.code == KeyCode::Esc && self.jobs.active(Slot::Picker) {
+            self.jobs.cancel(Slot::Picker);
+            return self.ok("Cancelled");
+        }
         if let KeyCode::Char('?') = k.code {
             self.modal = Modal::Help(Default::default());
             return;
@@ -1591,8 +1821,11 @@ impl App {
                 if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
                     cfg::secret_del(&c.name, "tokens");
                     cfg::secret_del(&c.name, "api_key");
+                    if self.connecting == c.name {
+                        self.jobs.cancel(Slot::Connect);
+                    }
                     if self.cfg.active == c.name {
-                        self.client = None;
+                        self.disconnect();
                     }
                     self.refresh_creds();
                     self.ok(format!("Logged out of {} (client secret kept; Enter to log in again)", c.name));
@@ -1787,13 +2020,7 @@ impl App {
             return;
         }
         self.pinned_for = self.cur_id();
-        let before = self.detail.as_ref().map(|d| d.id);
-        self.load_detail(id, false, true);
-        if self.detail.as_ref().map(|d| d.id) == Some(id) {
-            self.nav.push(cur);
-        } else if before.is_some() {
-            self.pinned_for = None;
-        }
+        self.fetch_detail(id, false, true, Some(cur));
     }
 
     fn back(&mut self) {
@@ -1836,12 +2063,10 @@ impl App {
             KeyCode::Char('<') => self.resize_split(-5),
             KeyCode::Char('>') => self.resize_split(5),
             _ if tab == 2 && self.agents_key(k, Some(id)) => {}
-            KeyCode::Char('r') => {
-                self.detail_err = None;
-                self.open_issue(id, true)
-            }
+            KeyCode::Char('r') => self.open_issue(id, true),
             KeyCode::Char('o') => self.browse(id),
             KeyCode::Char('Y') => self.copy_ctx(id, None),
+            KeyCode::Char('s' | 'p' | 'u' | 'c' | 'a' | 'd') if self.not_loaded() => {}
             KeyCode::Char('c') => {
                 self.modal = Modal::Editor(Editor { title: format!("Note on #{id}"), buf: self.draft_note.clone(), kind: EdKind::Note, up: Cell::new(0) });
             }
@@ -1871,38 +2096,25 @@ impl App {
     }
 
     fn pick_assignee(&mut self) {
-        let Some(pid) = self.detail.as_ref().and_then(|d| d.issue["project"]["id"].as_i64()) else { return };
-        self.busy("Loading assignable users…");
-        let mut all = vec![];
-        let mut err = None;
-        for page in 0..20 {
-            match self.client.as_ref().map(|c| c.list(&format!("/projects/{pid}/memberships.json"), "memberships", &[], page * 100, 100)) {
-                Some(Ok((m, total))) => {
-                    all.extend(m);
-                    if all.len() >= total {
-                        break;
-                    }
-                }
-                Some(Err(e)) => {
-                    err = Some(e.to_string());
-                    break;
-                }
-                None => return,
+        let Some((id, pid)) = self.detail.as_ref().and_then(|d| Some((d.id, d.issue["project"]["id"].as_i64()?))) else { return };
+        self.pick_later("Loading assignable users…", move |c| all_pages(c, &format!("/projects/{pid}/memberships.json"), "memberships"), move |app, r| {
+            if app.detail.as_ref().map(|d| d.id) != Some(id) {
+                return; // the choice would be applied to another issue
             }
-        }
-        self.busy = None;
-        if let Some(e) = err {
-            return self.fail(format!("Cannot load project members: {e}"));
-        }
-        let mut items = vec![("(unassigned)".to_string(), String::new())];
-        for x in all {
-            let u = if x["user"].is_null() { &x["group"] } else { &x["user"] };
-            let (n, id) = (s(&u["name"]), u["id"].to_string());
-            if !items.iter().any(|i| i.1 == id) && !n.is_empty() {
-                items.push((if x["user"].is_null() { format!("{n} (group)") } else { n }, id));
+            let all = match r {
+                Ok(all) => all,
+                Err(e) => return app.fail(format!("Cannot load project members: {e}")),
+            };
+            let mut items = vec![("(unassigned)".to_string(), String::new())];
+            for x in all {
+                let u = if x["user"].is_null() { &x["group"] } else { &x["user"] };
+                let (n, id) = (s(&u["name"]), u["id"].to_string());
+                if !items.iter().any(|i| i.1 == id) && !n.is_empty() {
+                    items.push((if x["user"].is_null() { format!("{n} (group)") } else { n }, id));
+                }
             }
-        }
-        self.modal = Modal::Pick(Pick::new("Assign to", items, PickKind::Assignee));
+            app.modal = Modal::Pick(Pick::new("Assign to", items, PickKind::Assignee));
+        });
     }
 
 
@@ -1997,22 +2209,27 @@ impl App {
     }
 
     fn default_ctx_items(&self) -> Option<(Vec<CtxItem>, String)> {
-        let d = self.detail.as_ref()?;
+        let d = self.detail.as_ref().filter(|d| !d.partial)?;
         let att_dir = cfg::dir().join("attachments").join(&self.cfg.active).join(d.id.to_string()).to_string_lossy().to_string();
         Some((context::ctx_items(&d.issue, &d.notes, self.cfg.recent_messages, &att_dir), att_dir))
     }
 
     fn open_ctx(&mut self, target: Target) {
+        if self.not_loaded() {
+            return;
+        }
         let Some((items, att_dir)) = self.default_ctx_items() else { return };
         self.modal = Modal::Ctx(Ctx { items, sel: 0, redact: false, budget: self.cfg.context_budget, target, scroll: Cell::new(0), att_dir });
     }
 
     /// Y: the Context as the preview would show it (default selection), or exactly the preview's text when `shown` is given.
     fn copy_ctx(&mut self, id: i64, shown: Option<&Ctx>) {
-        if self.detail.as_ref().map(|d| d.id) != Some(id) {
+        if !self.detail.as_ref().is_some_and(|d| d.id == id && !d.partial) || self.wanted == Some(id) {
             self.load_detail(id, false, false);
+            self.copy_after = Some(id);
+            return self.ok(format!("Loading #{id} to copy its context…"));
         }
-        let Some(d) = self.detail.as_ref().filter(|d| d.id == id) else { return };
+        let Some(d) = self.detail.as_ref() else { return };
         let subject = s(&d.issue["subject"]);
         let def;
         let (items, redact, budget) = match shown {
@@ -2062,7 +2279,7 @@ impl App {
             if let (Some((name, id, size)), Some(cl)) = (&i.attach, &self.client) {
                 let path = std::path::Path::new(&c.att_dir).join(name);
                 let _ = std::fs::remove_file(&path); // our own directory: a copy from an earlier send is replaced
-                if let Err(e) = attachments::save(cl, *id, &path, *size) {
+                if let Err(e) = attachments::save(cl.as_ref(), *id, &path, *size) {
                     dl_err.push(format!("{name}: {}", e.message));
                 }
             }
@@ -2306,14 +2523,22 @@ impl App {
                     self.fail(format!("{} already exists; choose another path", path.display()));
                     return self.modal = Modal::Form(f);
                 }
-                self.busy(&format!("Downloading {name}…"));
-                let r = self.client.as_ref().map(|c| attachments::save(c, *id, &path, *size));
-                self.busy = None;
-                match r {
-                    Some(Ok(n)) => self.ok(format!("✓ Saved {n} bytes to {}", path.display())),
-                    Some(Err(e)) => self.fail(format!("Download failed: {}", e.message)),
-                    None => {}
+                if self.download.is_some() {
+                    return self.fail("A download is already running; wait for it to finish");
                 }
+                let (id, size) = (*id, *size);
+                self.download = Some(Download { name: name.clone(), path: path.clone(), size });
+                self.read(
+                    Slot::Download,
+                    move |c| attachments::save(c, id, &path, size).map(|n| (n, path)).map_err(|e| e.message),
+                    |app, r| {
+                        app.download = None;
+                        match r {
+                            Ok((n, path)) => app.ok(format!("✓ Saved {n} bytes to {}", path.display())),
+                            Err(e) => app.fail(format!("Download failed: {e}")),
+                        }
+                    },
+                );
             }
         }
     }
@@ -2498,6 +2723,9 @@ impl App {
                 });
             }
             PickKind::DeleteConn(name) => {
+                if self.connecting == name {
+                    self.jobs.cancel(Slot::Connect);
+                }
                 if val == "y" {
                     for k in ["tokens", "api_key", "client_secret"] {
                         cfg::secret_del(&name, k);
@@ -2506,7 +2734,7 @@ impl App {
                     self.cfg.connections.retain(|c| c.name != name);
                     if self.cfg.active == name {
                         self.cfg.active.clear();
-                        self.client = None;
+                        self.disconnect();
                     }
                     if let Err(e) = synced.and_then(|_| self.cfg.save()) {
                         return self.fail(e);
@@ -2585,26 +2813,32 @@ impl App {
         let Some((pid, _)) = self.filters.project.clone() else {
             return self.fail("Pick a project first (P): a Scope belongs to a project");
         };
-        self.busy("Loading choices…");
-        let conn = self.cfg.active.clone();
-        let mut items = vec![("(no scope)".to_string(), "-".to_string())];
-        let mut err = None;
-        for (i, d) in self.ui_scopes.iter().enumerate() {
-            match screens::call(&d.list_command, json!({"project": pid.to_string()}), false, &conn) {
-                Ok(v) => {
-                    for c in screens::parse_choices(&v) {
-                        let hint = if c.hint.is_empty() { String::new() } else { format!("  ({})", c.hint) };
-                        items.push((format!("{}: {}{hint}", d.title, c.label), format!("{i}\x1f{}\x1f{}", c.value, c.label)));
+        let (conn, decls) = (self.cfg.active.clone(), self.ui_scopes.clone());
+        self.pick_later(
+            "Loading choices…",
+            move |_| {
+                let mut items = vec![("(no scope)".to_string(), "-".to_string())];
+                let mut err = None;
+                for (i, d) in decls.iter().enumerate() {
+                    match screens::call(&d.list_command, json!({"project": pid.to_string()}), false, &conn) {
+                        Ok(v) => {
+                            for c in screens::parse_choices(&v) {
+                                let hint = if c.hint.is_empty() { String::new() } else { format!("  ({})", c.hint) };
+                                items.push((format!("{}: {}{hint}", d.title, c.label), format!("{i}\x1f{}\x1f{}", c.value, c.label)));
+                            }
+                        }
+                        Err(e) => err = Some(e),
                     }
                 }
-                Err(e) => err = Some(e),
-            }
-        }
-        self.busy = None;
-        if let (1, Some(e)) = (items.len(), err) {
-            return self.fail(format!("Scope choices: {e}"));
-        }
-        self.modal = Modal::Pick(Pick::new("Scope", items, PickKind::Scope));
+                (items, err)
+            },
+            |app, (items, err)| {
+                if let (1, Some(e)) = (items.len(), err) {
+                    return app.fail(format!("Scope choices: {e}"));
+                }
+                app.modal = Modal::Pick(Pick::new("Scope", items, PickKind::Scope));
+            },
+        );
     }
 
     /// Screens are offered once there is a Project and, when extensions declare Scopes, a chosen Scope.
@@ -2790,19 +3024,21 @@ impl App {
             return self.fail("No card selected");
         };
         let (id, pid, list, current) = (item.id, s.project.0, sc.decl.list_command.clone(), sc.value.clone());
-        self.busy("Loading choices…");
-        let r = screens::call(&list, json!({"project": pid.to_string()}), false, &self.cfg.active.clone());
-        self.busy = None;
-        match r {
-            Ok(v) => {
-                let items: Vec<(String, String)> = screens::parse_choices(&v).into_iter().filter(|c| c.value != current).map(|c| (c.label.clone(), format!("{}\x1f{}", c.value, c.label))).collect();
-                if items.is_empty() {
-                    return self.fail("No other choice to move to");
+        let conn = self.cfg.active.clone();
+        self.pick_later(
+            "Loading choices…",
+            move |_| screens::call(&list, json!({"project": pid.to_string()}), false, &conn),
+            move |app, r| match r {
+                Ok(v) => {
+                    let items: Vec<(String, String)> = screens::parse_choices(&v).into_iter().filter(|c| c.value != current).map(|c| (c.label.clone(), format!("{}\x1f{}", c.value, c.label))).collect();
+                    if items.is_empty() {
+                        return app.fail("No other choice to move to");
+                    }
+                    app.modal = Modal::Pick(Pick::new(format!("Move #{id} to"), items, PickKind::MoveScope(id)));
                 }
-                self.modal = Modal::Pick(Pick::new(format!("Move #{id} to"), items, PickKind::MoveScope(id)));
-            }
-            Err(e) => self.fail(format!("Scope choices: {e}")),
-        }
+                Err(e) => app.fail(format!("Scope choices: {e}")),
+            },
+        );
     }
 
     fn confirm_move(&mut self, req: MoveReq) {
