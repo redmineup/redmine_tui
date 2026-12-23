@@ -92,7 +92,7 @@ impl Client {
             let secret = cfg::credential(&conn.name, "client_secret").map(|(s, _)| s);
             Cred::Oauth { tokens, secret, from }
         };
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::proxy::agent(&conn.url)
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(25))
             .redirects(0)

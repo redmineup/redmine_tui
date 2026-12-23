@@ -31,6 +31,7 @@ On GitHub: `feature/<name>` and `fix/<name>` branch from `dev` and return to it 
 
 - `app.rs` (the bulk): the `App` state machine — views, filters, forms, pickers, modals, hit-testing for mouse. Event loop is `App::run`.
 - `ui.rs`: ratatui rendering of `App` state. A bottom-bar hint whose key cannot act now is hidden by `ui::usable`. `popup.rs`: the frame every modal is drawn in; `help.rs`: the Help modal; a new or changed key goes into its `SECTIONS`. `theme.rs`: every TUI color (Herdr's Catppuccin Mocha); take colors from it, not `Color::` literals (exceptions: syntax highlighting, the lightgreen Board color). `rich.rs`: Textile/Markdown → styled text (pulldown-cmark, syntect).
+- `proxy.rs`: every HTTP client is built by `proxy::agent(url)` (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, `NO_PROXY`, loopback always direct); never `ureq::AgentBuilder::new()`.
 - `jobs.rs`: background reads (ADR-0019). A read goes through `App::read` or `pick_later` and applies its result on the main loop; never call the Server for a read on the UI thread. Writes stay blocking (`reload_now`).
 - `rm.rs`: Redmine REST client (ureq). `auth.rs`: OAuth authorization-code flow on a loopback port, and which scopes to ask for (ADR-0017) (+ API-key mode). `cfg.rs`: saved Connections (TOML) and secrets in the OS keyring.
 - `conns.rs`, `conns_ui.rs`: the Connections popup (`C`), a layer under the modals (`App.conns`), its background Connection status checks and the Granted scopes viewer. The module table in `conns.rs` only labels scopes; never grant or infer from it.

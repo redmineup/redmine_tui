@@ -45,6 +45,8 @@ Scopes need not be named ([ADR-0017](./adr/0017-oauth-scopes-are-found-out-at-lo
 
 Every command takes `--connection NAME`; without it the active Connection is used (`connection use NAME` changes it and needs the `operator` profile). Connections never share issues, caches or credentials: issue #5 on two Servers is two different issues.
 
+Behind a proxy, the TUI and the CLI read `HTTPS_PROXY` (`HTTP_PROXY` for plain http), else `ALL_PROXY`, in either case, and skip the hosts in `NO_PROXY`; loopback is always direct. Only HTTP proxies: a `socks5://` value is passed over.
+
 ## Reading
 
 ```sh

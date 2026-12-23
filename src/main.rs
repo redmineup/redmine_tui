@@ -20,6 +20,7 @@ mod ops;
 mod output;
 mod policy;
 mod popup;
+mod proxy;
 mod reads;
 mod resources;
 mod rich;
