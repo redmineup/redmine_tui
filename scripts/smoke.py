@@ -314,6 +314,15 @@ send("n", 0.6); send("two\r"); send(f"\x15http://127.0.0.1:{port}\r"); send("\x1
 check(seen("‹ API key ›") and not seen("OAuth client ID"), "new connection: the arrows choose API key and the OAuth fields go")
 send("\r"); send("k3y\r", 2.5)
 check(seen("two (Mock User)") and not seen("esc close"), "new connection: save & connect switches and closes the popup")
+# edit: rename keeps the API key for the same Server; another address must not receive it
+send("C", 1.0); send("e", 0.6); check(seen("Edit connection 'two'") and seen(f"127.0.0.1:{port}"), "edit: e opens the filled form")
+send("\x15three\r"); send("\r"); send("\r"); send("\r", 2.5)
+check(seen("three (Mock User)") and not seen("esc close"), "edit: a rename keeps the stored key and reconnects")
+send("C", 1.0); check(seen("● three") and not seen("○ two"), "edit: the old name is gone")
+send("e", 0.6); send("\t"); send(f"\x15http://localhost:{port}\r"); send("\r"); send("\r", 1.0)
+check(seen("type the API key again"), "edit: a stored key is not sent to another address")
+send("\x1b", 0.5); send("\x1b", 0.5)
+check(seen("three (Mock User)"), "edit: cancelling leaves the Connection as it was")
 # new OAuth Connection (ADR-0017): short form, scopes asked for only when the Server does not tell them
 send("C", 0.6); send("n", 0.6)
 form = "\n".join(screen())

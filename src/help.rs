@@ -223,6 +223,7 @@ const SECTIONS: &[Section] = &[
         &[
             ("enter", "connect", Always),
             ("n", "new", Always),
+            ("e", "edit", Always),
             ("l", "login", Always),
             ("o", "login with a code", Always),
             ("x", "logout", Always),

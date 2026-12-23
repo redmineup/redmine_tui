@@ -26,7 +26,7 @@ pub struct Conn {
     pub passive: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Cfg {
     #[serde(default)]
     pub active: String,
