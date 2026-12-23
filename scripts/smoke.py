@@ -106,6 +106,12 @@ send("\t", 0.5)
 # selection on a forbidden issue shows the error in the pane
 send("j"); send("j", 1.5); check(seen("#3:") and (seen("permissiondenied") or seen("403")), "pane shows 403 for the selected issue")
 send("k"); send("k", 1.0)
+# double click on a list row: opens the issue and copies "#id subject"
+row = next(n for n, l in enumerate(screen()) if "Printer on fire" in l[:50])
+col = screen()[row].index("Printer on fire") + 1
+click(col, row + 1, 0.1); click(col, row + 1, 1.2)
+check(open(clip).read() == "#1 Printer on fire", "double click on a list row copies number and subject")
+send("b", 0.8)
 # mouse: click header "Subject" -> server sort
 click(14, 4, 1.0)
 check(last_issues().get("sort", "").startswith("subject"), "header click sorts by subject")

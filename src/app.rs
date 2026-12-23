@@ -1393,7 +1393,14 @@ impl App {
                     Some(RowKind::Group(..)) => self.toggle_group_row(),
                     Some(RowKind::Issue(_)) if dbl => {
                         if let Some(id) = self.cur_id() {
+                            let line = format!("#{id} {}", self.cur_issue().map(|i| s(&i["subject"])).unwrap_or_default());
                             self.open_issue(id, false);
+                            if self.detail_err.is_none() {
+                                match agent::copy(&line) {
+                                    Ok(()) => self.ok(format!("Copied {line}")),
+                                    Err(e) => self.fail(format!("Cannot copy #{id}: {e}")),
+                                }
+                            }
                         }
                     }
                     _ => {}

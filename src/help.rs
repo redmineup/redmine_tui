@@ -236,7 +236,7 @@ const SECTIONS: &[Section] = &[
             ("click", "rows, tabs, links, key hints", Always),
             ("click a header", "sort", Always),
             ("click a chip", "change filter, ✕ clears it", Always),
-            ("double click", "open", Always),
+            ("double click", "open; an issue row also copies #id and subject", Always),
             ("wheel", "scroll", Always),
             ("drag the pane border", "resize panes", Always),
             ("drag in the issue", "select and copy", Always),
