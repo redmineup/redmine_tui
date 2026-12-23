@@ -18,6 +18,7 @@ const FOOT: [&[(&str, &str, char)]; 2] = [
     &[
         ("Enter", "connect", '\n'),
         ("n", "new", 'n'),
+        ("e", "edit", 'e'),
         ("l", "login", 'l'),
         ("o", "login with code", 'o'),
         ("x", "logout", 'x'),
@@ -39,7 +40,7 @@ fn usable(app: &App, key: char) -> bool {
         '\n' => c.is_some_and(|c| c.auth == "oauth" || app.conn_ok(c)),
         'l' | 'o' => c.is_some_and(|c| c.auth == "oauth"),
         'x' => c.is_some_and(|c| app.conn_ok(c)),
-        'D' | 's' | 'r' => c.is_some(),
+        'D' | 's' | 'r' | 'e' => c.is_some(),
         'q' => app.client.is_none(), // with a Server behind the popup, Esc closes it
         _ => true,
     }

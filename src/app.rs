@@ -136,7 +136,8 @@ const OOB: &str = "OOB (paste authorization code)";
 const APP_PAGE: &str = "Yes (Authorize on the application page)";
 pub enum FormKind {
     /// `advanced` also shows the rarely needed OAuth fields.
-    NewConn { advanced: bool },
+    /// `edit` is the name of the saved Connection being changed.
+    NewConn { advanced: bool, edit: Option<String> },
     Search,
     Download { name: String, id: u64, size: Option<u64> },
     OobCode,
@@ -155,7 +156,7 @@ pub struct Form {
 impl Form {
     /// Fields on screen: a new Connection shows only those of the chosen auth.
     pub fn shown(&self, i: usize) -> bool {
-        let FormKind::NewConn { advanced } = self.kind else { return true };
+        let FormKind::NewConn { advanced, .. } = self.kind else { return true };
         let key = self.fields[2].val == AUTH_KEY;
         match i {
             0..=2 => true,
@@ -533,6 +534,12 @@ fn make_detail(id: i64, issue: Value) -> Detail {
     let notes = context::notes(&issue);
     let updated = s(&issue["updated_on"]);
     Detail { id, issue, notes, tab: 0, scroll: 0, updated, link_sel: None, partial: false }
+}
+
+/// Scheme, host and port: where a Credential goes.
+fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
+    origin(a).is_some() && origin(a) == origin(b)
 }
 
 fn contains(r: Rect, x: u16, y: u16) -> bool {
@@ -1934,6 +1941,7 @@ impl App {
             (KeyCode::Char('q'), _) if self.client.is_none() => self.quit = true,
             (KeyCode::Char('?'), _) => self.modal = Modal::Help(Default::default()),
             (KeyCode::Char('n'), _) => self.new_conn_form(),
+            (KeyCode::Char('e'), Some(c)) => self.edit_conn_form(&c),
             (KeyCode::Char('r'), _) => {
                 for c in &self.cfg.connections {
                     self.checker.check(c, true);
@@ -2000,21 +2008,51 @@ impl App {
                 Field::choice("Authorization only", &["No", APP_PAGE]),
             ],
             sel: 0,
-            kind: FormKind::NewConn { advanced: false },
+            kind: FormKind::NewConn { advanced: false, edit: None },
         });
     }
 
+    /// `e`: the same form, filled from the saved Connection. Secrets are never shown: empty keeps the stored one.
+    fn edit_conn_form(&mut self, c: &Conn) {
+        self.new_conn_form();
+        let Modal::Form(f) = &mut self.modal else { return };
+        f.title = format!("Edit connection '{}'", c.name);
+        f.help = "An empty secret keeps the stored one. After a change of the Server address or of Authentication the stored secrets are not reused: type them again.\n←→ change a choice, Ctrl+A advanced settings. Enter on the last field saves and connects.".into();
+        let scopes = auth::fixed_scopes(c).unwrap_or_default().to_string();
+        let advanced = !scopes.is_empty() || c.port != cfg::DEFAULT_PORT || c.passive;
+        for (i, val) in [
+            (0, c.name.clone()),
+            (1, c.url.clone()),
+            (2, if c.auth == "apikey" { AUTH_KEY } else { AUTH_OAUTH }.to_string()),
+            (4, c.client_id.clone()),
+            (6, if c.oob { OOB } else { LOOPBACK }.to_string()),
+            (7, scopes),
+            (8, c.port.to_string()),
+            (9, if c.passive { APP_PAGE } else { "No" }.to_string()),
+        ] {
+            f.fields[i].val = val;
+        }
+        f.kind = FormKind::NewConn { advanced, edit: Some(c.name.clone()) };
+    }
+
+    /// Saves the form, as a new Connection or over the edited one.
     fn submit_conn(&mut self, f: &Form) -> Result<String, String> {
         let v = |i: usize| f.fields[i].val.trim().to_string();
+        let FormKind::NewConn { edit, .. } = &f.kind else { return Err("not a connection form".into()) };
         self.cfg.sync()?;
-        let mut c = cfg::new_conn(&self.cfg, &v(0), &v(1))?;
+        let old = edit.as_ref().and_then(|n| self.cfg.conn(n)).cloned();
+        let mut others = self.cfg.clone();
+        others.connections.retain(|c| Some(&c.name) != edit.as_ref());
+        let mut c = cfg::new_conn(&others, &v(0), &v(1))?;
         let name = c.name.clone();
-        if v(2) == AUTH_KEY {
-            c.auth = "apikey".into();
-            if v(3).is_empty() {
-                return Err("API key required".into());
-            }
-            cfg::secret_set(&name, "api_key", &v(3))?;
+        c.auth = if v(2) == AUTH_KEY { "apikey" } else { "oauth" }.into();
+        // A stored secret belongs to one Server and Auth mode: it must never be sent to another.
+        let moved = old.as_ref().is_some_and(|o| o.auth != c.auth || !same_origin(&o.url, &c.url));
+        let stored = |kind: &str| old.as_ref().filter(|_| !moved).and_then(|o| cfg::secret_get(&o.name, kind));
+        let mut keep: Vec<(&str, String)> = vec![];
+        if c.auth == "apikey" {
+            let key = if v(3).is_empty() { stored("api_key") } else { Some(v(3)) };
+            keep.push(("api_key", key.ok_or(if moved { "the Server address or Authentication changed: type the API key again" } else { "API key required" })?));
         } else {
             c.auth = "oauth".into();
             if v(4).is_empty() {
@@ -2025,14 +2063,44 @@ impl App {
             c.scopes = auth::parse_scopes(&v(7))?;
             c.port = if c.oob { cfg::DEFAULT_PORT } else { v(8).parse().map_err(|_| "bad callback port")? };
             c.passive = v(9) == APP_PAGE;
-            if !v(5).is_empty() {
-                cfg::secret_set(&name, "client_secret", &v(5))?;
+            let same_app = old.as_ref().is_some_and(|o| o.client_id == c.client_id);
+            let secret = if v(5).is_empty() { stored("client_secret").filter(|_| same_app) } else { Some(v(5)) };
+            keep.extend(secret.map(|s| ("client_secret", s)));
+            // tokens were granted to one application for one scope list
+            if same_app && old.as_ref().is_some_and(|o| auth::fixed_scopes(o).unwrap_or_default() == c.scopes) {
+                keep.extend(stored("tokens").map(|t| ("tokens", t)));
             }
         }
-        self.cfg.connections.push(c.clone());
+        for (kind, secret) in &keep {
+            cfg::secret_set(&name, kind, secret)?;
+        }
+        match old.as_ref().and_then(|o| self.cfg.connections.iter().position(|x| x.name == o.name)) {
+            Some(i) => {
+                self.cfg.connections[i] = c.clone();
+                self.conn_sel = i;
+            }
+            None => {
+                self.cfg.connections.push(c.clone());
+                self.conn_sel = self.cfg.connections.len() - 1;
+            }
+        }
+        if let Some(o) = &old {
+            if self.cfg.active == o.name {
+                self.disconnect(); // the client in use was built from the old settings
+                self.cfg.active = name.clone();
+            }
+            for kind in ["api_key", "client_secret", "tokens"] {
+                if o.name != name || !keep.iter().any(|k| k.0 == kind) {
+                    cfg::secret_del(&o.name, kind);
+                }
+            }
+            if o.name != name && let Some(st) = &self.store {
+                st.rename_conn(&o.name, &name);
+            }
+            self.checker.forget(&o.name);
+        }
         self.cfg.save()?;
         self.refresh_creds();
-        self.conn_sel = self.cfg.connections.len() - 1;
         self.checker.check(&c, true);
         Ok(name)
     }
@@ -2546,7 +2614,7 @@ impl App {
                     self.modal = Modal::Form(f);
                 }
                 KeyCode::Char('a') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if let FormKind::NewConn { advanced } = &mut f.kind {
+                    if let FormKind::NewConn { advanced, .. } = &mut f.kind {
                         *advanced = !*advanced;
                     }
                     if !f.shown(f.sel) {
@@ -2700,7 +2768,8 @@ impl App {
             },
             FormKind::NewConn { .. } => match self.submit_conn(&f) {
                 Ok(name) => {
-                    if self.cfg.conn(&name).map(|c| c.auth == "oauth").unwrap_or(false) { self.start_login(&name) } else { self.activate(&name) }
+                    // an edit may have kept the tokens: then there is nothing to log in for
+                    if self.cfg.conn(&name).is_some_and(|c| c.auth == "oauth" && !self.conn_ok(c)) { self.start_login(&name) } else { self.activate(&name) }
                 }
                 Err(e) => {
                     self.fail(e);
@@ -3288,7 +3357,7 @@ mod tests {
             fields[2].val = auth.into();
             fields[6].val = redirect.into();
             fields[8].val = "4000".into();
-            Form { title: String::new(), help: String::new(), fields, sel, kind: FormKind::NewConn { advanced } }
+            Form { title: String::new(), help: String::new(), fields, sel, kind: FormKind::NewConn { advanced, edit: None } }
         };
         let walk = |auth, redirect, adv| (0..10).filter(|&i| form(auth, redirect, 0, adv).shown(i)).collect::<Vec<_>>();
         assert_eq!(walk(AUTH_KEY, LOOPBACK, true), [0, 1, 2, 3]);
@@ -3300,6 +3369,14 @@ mod tests {
         assert_eq!(form(AUTH_OAUTH, LOOPBACK, 0, false).redirect_uri().as_deref(), Some("http://127.0.0.1:4000/callback"));
         assert_eq!(form(AUTH_OAUTH, OOB, 0, false).redirect_uri().as_deref(), Some(cfg::OOB_REDIRECT));
         assert_eq!(form(AUTH_KEY, LOOPBACK, 0, false).redirect_uri(), None);
+    }
+
+    #[test]
+    fn a_secret_follows_only_the_same_origin() {
+        assert!(same_origin("https://r.example", "https://r.example:443/redmine"));
+        for other in ["http://r.example", "https://r.example:8443", "https://www.r.example", "nonsense"] {
+            assert!(!same_origin("https://r.example", other), "{other}");
+        }
     }
 
     #[test]

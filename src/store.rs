@@ -78,6 +78,11 @@ impl Store {
         .map_err(|e| e.to_string())
     }
 
+    /// Associations follow a renamed Connection.
+    pub fn rename_conn(&self, old: &str, new: &str) {
+        let _ = self.0.execute("UPDATE issue_sessions SET conn = ?1 WHERE conn = ?2", [new, old]);
+    }
+
     pub fn relink(&self, id: i64, agent: &str, session: Option<&str>, pane: &str) {
         let _ = self.0.execute("UPDATE issue_sessions SET agent=?1, session_id=?2, pane_id=?3, updated_at=?4 WHERE id=?5", params![agent, session, pane, cfg::now() as i64, id]);
     }
