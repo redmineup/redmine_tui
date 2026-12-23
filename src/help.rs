@@ -227,6 +227,10 @@ const SECTIONS: &[Section] = &[
             ("o", "login with a code", Always),
             ("x", "logout", Always),
             ("D", "delete", Always),
+            ("r", "check the status again", Always),
+            ("s", "granted scopes", Always),
+            ("/", "filter", Always),
+            ("esc", "close", Always),
         ],
     ),
     (

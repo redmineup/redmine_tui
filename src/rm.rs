@@ -39,6 +39,8 @@ pub struct Client {
     pub conn: Conn,
     agent: ureq::Agent,
     cred: Mutex<Cred>,
+    /// Never refresh tokens that came from the environment (see `keep_env_tokens`).
+    keep_env: bool,
 }
 
 /// HTTPS only; plain http just for a loopback host with `allow_http`.
@@ -95,7 +97,7 @@ impl Client {
             .timeout(Duration::from_secs(25))
             .redirects(0)
             .build();
-        Ok(Client { conn: conn.clone(), agent, cred: Mutex::new(cred) })
+        Ok(Client { conn: conn.clone(), agent, cred: Mutex::new(cred), keep_env: false })
     }
 
     fn base(&self) -> &str {
@@ -111,6 +113,19 @@ impl Client {
     fn refresh(&self, old: &str) -> Result<(), Err> {
         let mut c = self.cred();
         if let Cred::Oauth { tokens, secret, from } = &mut *c && tokens.access == old {
+            if self.keep_env && matches!(from, cfg::Source::Env(_)) {
+                return Err(Err::Auth("the token from the environment has expired".into()));
+            }
+            // Every Client of this process takes its turn here, and another may have refreshed the stored tokens already.
+            static TURN: Mutex<()> = Mutex::new(());
+            let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            if *from == cfg::Source::Keyring
+                && let Some(t) = cfg::credential(&self.conn.name, "tokens").and_then(|(t, _)| auth::parse_tokens(&t))
+                && t.access != old
+            {
+                *tokens = t;
+                return Ok(());
+            }
             let n = auth::refresh(&self.conn, secret.as_deref(), tokens).map_err(|e| Err::Auth(format!("{e}; run 'auth login' to log in again")))?;
             match from {
                 cfg::Source::Keyring => {
@@ -123,6 +138,20 @@ impl Client {
             *tokens = n;
         }
         Ok(())
+    }
+
+    /// For a background check: a refreshed environment token could not be saved and would break the one in use.
+    pub fn keep_env_tokens(&mut self) {
+        self.keep_env = true;
+    }
+
+    /// Whether the Server answers at all: one request without credentials.
+    pub fn reach(&self) -> Result<(), Err> {
+        match self.agent.get(&format!("{}/users/current.json", self.base())).call() {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::Status(c, r)) => Err(Err::Http(c, err_text(r))),
+            Err(ureq::Error::Transport(t)) => Err(Err::Net(t.to_string())),
+        }
     }
 
     fn fresh(&self) -> Result<(), Err> {
@@ -317,7 +346,7 @@ mod tests {
                 String::from_utf8_lossy(&buf[..n]).into_owned()
             });
             let conn: Conn = toml::from_str(&format!("name = \"c\"\nurl = \"{url}\"\nauth = \"x\"\nallow_http = true\n")).unwrap();
-            let client = Client { conn, agent: ureq::AgentBuilder::new().redirects(0).build(), cred: Mutex::new(cred) };
+            let client = Client { conn, agent: ureq::AgentBuilder::new().redirects(0).build(), cred: Mutex::new(cred), keep_env: false };
             let mut out = vec![];
             assert_eq!(client.stream("/attachments/download/31", &mut out).unwrap(), 3);
             let req = server.join().unwrap();

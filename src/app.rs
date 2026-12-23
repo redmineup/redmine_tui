@@ -5,6 +5,7 @@ use crate::context::{self, CtxItem, Note};
 use crate::rich::{self, Fmt};
 use crate::screens::{self, Data, MoveReq, ScopeDecl, ScopeSel, ScreenDecl};
 use crate::attachments::{self, safe_name};
+use crate::conns::{self, Checker, Row};
 use crate::jobs::{Jobs, Slot};
 use crate::rm::{s, Client, Err};
 use crate::select::{self, Sel};
@@ -25,7 +26,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq)]
 pub enum View {
-    Conns,
     Issues,
     Detail,
     Agents,
@@ -106,7 +106,34 @@ pub struct Field {
     pub label: String,
     pub val: String,
     pub secret: bool,
+    /// Non-empty: the value is one of these, chosen with ←→ and never typed.
+    pub choices: &'static [&'static str],
 }
+
+impl Field {
+    pub fn text(label: &str, val: &str) -> Field {
+        Field { label: label.into(), val: val.into(), secret: false, choices: &[] }
+    }
+    fn secret(label: &str) -> Field {
+        Field { secret: true, ..Field::text(label, "") }
+    }
+    fn choice(label: &str, choices: &'static [&'static str]) -> Field {
+        Field { choices, ..Field::text(label, choices[0]) }
+    }
+    /// The next or previous choice, going round.
+    fn turn(&mut self, d: isize) {
+        let n = self.choices.len() as isize;
+        if let Some(i) = self.choices.iter().position(|c| *c == self.val) {
+            self.val = self.choices[(i as isize + d).rem_euclid(n) as usize].into();
+        }
+    }
+}
+
+const AUTH_OAUTH: &str = "OAuth 2.0";
+const AUTH_KEY: &str = "API key";
+const LOOPBACK: &str = "Loopback (automatic callback)";
+const OOB: &str = "OOB (paste authorization code)";
+const APP_PAGE: &str = "Yes (Authorize on the application page)";
 pub enum FormKind {
     /// `advanced` also shows the rarely needed OAuth fields.
     NewConn { advanced: bool },
@@ -129,13 +156,22 @@ impl Form {
     /// Fields on screen: a new Connection shows only those of the chosen auth.
     pub fn shown(&self, i: usize) -> bool {
         let FormKind::NewConn { advanced } = self.kind else { return true };
-        let key = self.fields[2].val.trim() == "apikey";
+        let key = self.fields[2].val == AUTH_KEY;
         match i {
             0..=2 => true,
             3 => key,
-            4 | 5 | 8 => !key,
+            4..=6 => !key,
+            8 => !key && advanced && self.fields[6].val == LOOPBACK, // the port of the callback
             _ => !key && advanced,
         }
+    }
+    /// The redirect URI the application on the Server needs, for the chosen redirect method.
+    pub fn redirect_uri(&self) -> Option<String> {
+        if !matches!(self.kind, FormKind::NewConn { .. }) || self.fields[2].val != AUTH_OAUTH {
+            return None;
+        }
+        let port = self.fields[8].val.trim().parse().unwrap_or(cfg::DEFAULT_PORT);
+        Some(cfg::redirect_uri(&Conn { oob: self.fields[6].val == OOB, port, ..Default::default() }))
     }
     /// The next (`d` 1) or previous (-1) shown field, wrapping.
     fn step(&self, d: isize) -> usize {
@@ -236,6 +272,7 @@ pub enum Modal {
     Editor(Editor),
     Ctx(Ctx),
     Wait(String),
+    Scopes(conns::Scopes),
     Help(crate::help::Help),
 }
 
@@ -340,6 +377,9 @@ pub struct App {
     pub view: View,
     pub modal: Modal,
     pub conn_sel: usize,
+    /// The Connections popup, when open.
+    pub conns: Option<conns::List>,
+    pub checker: Checker,
     pub filters: Filters,
     pub issues: Issues,
     pub detail: Option<Detail>,
@@ -523,9 +563,11 @@ impl App {
             store,
             client: None,
             user: String::new(),
-            view: View::Conns,
+            view: View::Issues,
             modal: Modal::None,
             conn_sel: 0,
+            conns: None,
+            checker: Checker::default(),
             filters: Filters::default(),
             issues: Issues { items: vec![], rows: vec![], collapsed: HashSet::new(), total: 0, offset: 0, sel: 0, stale: false, top: Cell::new(0) },
             detail: None,
@@ -639,7 +681,8 @@ impl App {
         if !self.cfg.active.is_empty() && self.cfg.conn(&self.cfg.active).is_some() {
             let n = self.cfg.active.clone();
             self.activate(&n);
-            self.follow();
+        } else {
+            self.open_conns();
         }
         self.dirty = true;
         while !self.quit {
@@ -654,6 +697,9 @@ impl App {
             }
             if self.oauth.is_some() {
                 self.poll_oauth();
+                self.dirty = true;
+            }
+            if self.checker.poll() {
                 self.dirty = true;
             }
             if self.poll_jobs() {
@@ -783,13 +829,19 @@ impl App {
                     app.filters = Filters::default();
                     app.issues.offset = 0;
                     app.view = View::Issues;
+                    app.conns = None;
                     app.ok(format!("Connected to {} as {}", name, app.user));
                     if let Some(w) = warn {
                         app.fail(w);
                     }
                     app.load_issues();
                 }
-                Err(e) => app.fail(format!("{name}: {e}")),
+                Err(e) => {
+                    if app.client.is_none() && app.conns.is_none() {
+                        app.open_conns();
+                    }
+                    app.fail(format!("{name}: {e}"));
+                }
             }) as Apply
         });
     }
@@ -893,7 +945,7 @@ impl App {
                             } else {
                                 format!("The browser was opened (if not, Ctrl+Y copies the address):\n{}\n\nApprove the application, then paste the code shown by Redmine. Enter = submit, Esc = cancel.", short_url(&u))
                             },
-                            fields: vec![Field { label: "Code".into(), val: String::new(), secret: false }],
+                            fields: vec![Field::text("Code", "")],
                             sel: 0,
                             kind: FormKind::OobCode,
                         });
@@ -929,6 +981,7 @@ impl App {
                             self.cfg.save()
                         });
                         self.refresh_creds();
+                        self.recheck(&name);
                         self.activate_then(&name, t.admin_warning().map(String::from));
                         if let Err(e) = saved {
                             self.fail(e);
@@ -941,7 +994,7 @@ impl App {
                         self.modal = Modal::Form(Form {
                             title: "Client secret".into(),
                             help: "The Server wants a client secret for this application, and it is missing or wrong. Paste it (Redmine shows it only once, when the application is created), or have the application made non-confidential on the Server (oauth_applications.confidential = false) and log in again. Enter = save and log in again, Esc = cancel.".into(),
-                            fields: vec![Field { label: "Client secret".into(), val: String::new(), secret: true }],
+                            fields: vec![Field::secret("Client secret")],
                             sel: 0,
                             kind: FormKind::Secret(conn),
                         });
@@ -1202,7 +1255,7 @@ impl App {
 
     fn search_form(&mut self) {
         let v = self.filters.search.clone().unwrap_or_default();
-        self.modal = Modal::Form(Form { title: "Search".into(), help: "Issue number, or text in the subject. Empty clears the search.".into(), fields: vec![Field { label: "Search".into(), val: v, secret: false }], sel: 0, kind: FormKind::Search });
+        self.modal = Modal::Form(Form { title: "Search".into(), help: "Issue number, or text in the subject. Empty clears the search.".into(), fields: vec![Field::text("Search", &v)], sel: 0, kind: FormKind::Search });
     }
 
     fn pick_status_filter(&mut self) {
@@ -1655,6 +1708,12 @@ impl App {
                     self.refresh_live();
                 }
             }
+            Hit::PickRow(i) if matches!(self.modal, Modal::Scopes(_)) => {
+                if let Modal::Scopes(v) = &mut self.modal {
+                    v.sel = i;
+                }
+                self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             Hit::PickRow(i) => {
                 if let Modal::Pick(p) = &mut self.modal {
                     p.sel = i;
@@ -1677,13 +1736,14 @@ impl App {
                     }
                 }
             }
-            Hit::ConnRow(i) => {
+            Hit::ConnRow(i) if matches!(self.modal, Modal::None) => {
                 self.conn_sel = i;
                 if dbl {
                     self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 }
             }
             Hit::AgentRow(i) => self.arow_sel = i,
+            Hit::ConnRow(_) => {}
             Hit::Card(c, r) => {
                 if let Some(s) = self.scr.as_mut() {
                     s.col = c;
@@ -1713,6 +1773,12 @@ impl App {
                 t.sel = mv(t.sel, n);
             }
             (Modal::Help(h), _) => h.scroll_by(d),
+            (Modal::Scopes(v), _) => v.sel = mv(v.sel, v.rows().len()),
+            (Modal::None, _) if self.conns.is_some() => {
+                let vis = self.conns.as_ref().map(|c| c.visible(&self.cfg.connections)).unwrap_or_default();
+                let at = vis.iter().position(|&i| i == self.conn_sel).unwrap_or(0);
+                self.conn_sel = vis.get(mv(at, vis.len())).copied().unwrap_or(self.conn_sel);
+            }
             (Modal::Editor(e), _) => e.scroll_by(d),
             (Modal::Ctx(c), Hit::PickArea) => c.sel = mv(c.sel, c.items.len()),
             (Modal::Ctx(c), _) => c.scroll_by(d),
@@ -1734,8 +1800,11 @@ impl App {
             Modal::Form(f) => {
                 // a pasted list may come as lines
                 let c: String = t.trim_matches(['\n', '\r']).chars().map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c }).filter(|c| !c.is_control()).collect();
-                f.fields[f.sel].val.push_str(&c);
+                if f.fields[f.sel].choices.is_empty() {
+                    f.fields[f.sel].val.push_str(&c);
+                }
             }
+            Modal::Scopes(v) if v.filtering => v.filter.push_str(&t.replace(['\n', '\r'], "")),
             Modal::Editor(e) => {
                 e.buf.push_str(&t.replace('\r', ""));
                 e.up.set(0);
@@ -1743,6 +1812,11 @@ impl App {
             Modal::Pick(p) if p.filtering => p.filter.push_str(&t.replace(['\n', '\r'], "")),
             Modal::Help(h) if h.filtering => h.type_text(&t.replace(['\n', '\r'], "")),
             Modal::Tree(tr) if tr.filtering => tr.filter.push_str(&t.replace(['\n', '\r'], "")),
+            Modal::None => {
+                if let Some(c) = self.conns.as_mut().filter(|c| c.filtering) {
+                    c.filter.push_str(&t.replace(['\n', '\r'], ""));
+                }
+            }
             _ => {}
         }
     }
@@ -1756,6 +1830,9 @@ impl App {
         if !matches!(self.modal, Modal::None) {
             return self.key_modal(k);
         }
+        if self.conns.is_some() {
+            return self.key_conns(k);
+        }
         if k.code == KeyCode::Esc && self.jobs.active(Slot::Picker) {
             self.jobs.cancel(Slot::Picker);
             return self.ok("Cancelled");
@@ -1765,7 +1842,6 @@ impl App {
             return;
         }
         match self.view {
-            View::Conns => self.key_conns(k),
             View::Issues => self.key_issues(k),
             View::Detail => self.key_detail(k),
             View::Agents => self.key_agents(k),
@@ -1777,7 +1853,7 @@ impl App {
     fn global(&mut self, k: KeyEvent) -> bool {
         match k.code {
             KeyCode::Char('Q') => self.quit = true,
-            KeyCode::Char('C') => self.view = View::Conns,
+            KeyCode::Char('C') => self.open_conns(),
             KeyCode::Char('g') if self.herdr && self.client.is_some() => {
                 self.refresh_live();
                 self.arow_sel = 0;
@@ -1795,70 +1871,133 @@ impl App {
         true
     }
 
+    /// `C`: the popup over whatever is on screen, the active Connection selected, every Connection checked.
+    fn open_conns(&mut self) {
+        self.conns = Some(Default::default());
+        self.msg = (String::new(), false); // the popup's status line is about Connections only
+        self.conn_sel = self.cfg.connections.iter().position(|c| c.name == self.cfg.active).unwrap_or(0);
+        for c in &self.cfg.connections {
+            self.checker.check(c, false);
+        }
+    }
+
+    /// Asks again about one Connection after its Credential changed.
+    fn recheck(&mut self, name: &str) {
+        if let Some(c) = self.cfg.conn(name) {
+            self.checker.check(c, true);
+        }
+    }
+
     fn key_conns(&mut self, k: KeyEvent) {
-        let n = self.cfg.connections.len();
-        match k.code {
-            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.conn_sel = (self.conn_sel + 1).min(n - 1),
-            KeyCode::Up | KeyCode::Char('k') => self.conn_sel = self.conn_sel.saturating_sub(1),
-            KeyCode::Esc if self.client.is_some() => self.view = View::Issues,
-            KeyCode::Char('n') => self.new_conn_form(),
-            KeyCode::Enter => {
-                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
-                    if self.conn_ok(&c) { self.activate(&c.name) } else if c.auth == "oauth" { self.start_login(&c.name) } else { self.fail("No API key stored") }
+        let Some(list) = self.conns.as_mut() else { return };
+        let vis = list.visible(&self.cfg.connections);
+        let at = vis.iter().position(|&i| i == self.conn_sel);
+        let to = |d: isize| vis.get((at.unwrap_or(0) as isize + d).clamp(0, vis.len().saturating_sub(1) as isize) as usize).copied();
+        let moved = match k.code {
+            KeyCode::Down => to(1),
+            KeyCode::Up => to(-1),
+            KeyCode::Char('j') if !list.filtering => to(1),
+            KeyCode::Char('k') if !list.filtering => to(-1),
+            _ => None,
+        };
+        if let Some(i) = moved {
+            self.conn_sel = i;
+            return;
+        }
+        if list.filtering || (k.code == KeyCode::Esc && !list.filter.is_empty()) {
+            match k.code {
+                KeyCode::Esc => {
+                    list.filtering = false;
+                    list.filter.clear();
+                }
+                KeyCode::Enter => list.filtering = false,
+                KeyCode::Backspace => {
+                    list.filter.pop();
+                }
+                KeyCode::Char(c) => list.filter.push(c),
+                _ => {}
+            }
+            let vis = list.visible(&self.cfg.connections);
+            if !vis.contains(&self.conn_sel) {
+                self.conn_sel = vis.first().copied().unwrap_or(0);
+            }
+            return;
+        }
+        if k.code == KeyCode::Char('/') {
+            list.filtering = true;
+            return;
+        }
+        let conn = self.cfg.connections.get(self.conn_sel).filter(|_| vis.contains(&self.conn_sel)).cloned();
+        match (k.code, conn) {
+            (KeyCode::Esc, _) if self.client.is_some() => self.conns = None,
+            (KeyCode::Char('Q'), _) => self.quit = true,
+            (KeyCode::Char('q'), _) if self.client.is_none() => self.quit = true,
+            (KeyCode::Char('?'), _) => self.modal = Modal::Help(Default::default()),
+            (KeyCode::Char('n'), _) => self.new_conn_form(),
+            (KeyCode::Char('r'), _) => {
+                for c in &self.cfg.connections {
+                    self.checker.check(c, true);
                 }
             }
-            KeyCode::Char('l') => {
-                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
-                    if c.auth == "oauth" { self.relogin(c) } else { self.fail("API-key connection: delete and re-add to change the key") }
+            (KeyCode::Enter, Some(c)) => {
+                if self.conn_ok(&c) { self.activate(&c.name) } else if c.auth == "oauth" { self.start_login(&c.name) } else { self.fail("No API key stored") }
+            }
+            (KeyCode::Char('l'), Some(c)) => {
+                if c.auth == "oauth" { self.relogin(c) } else { self.fail("API-key connection: delete and re-add to change the key") }
+            }
+            (KeyCode::Char('o'), Some(c)) => {
+                if c.auth == "oauth" { self.relogin(Conn { oob: true, ..c }) } else { self.fail("API-key connection: there is no OAuth login") }
+            }
+            (KeyCode::Char('x'), Some(c)) => {
+                cfg::secret_del(&c.name, "tokens");
+                cfg::secret_del(&c.name, "api_key");
+                if self.connecting == c.name {
+                    self.jobs.cancel(Slot::Connect);
                 }
-            }
-            KeyCode::Char('o') => {
-                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
-                    if c.auth == "oauth" { self.relogin(Conn { oob: true, ..c }) } else { self.fail("API-key connection: there is no OAuth login") }
+                if self.cfg.active == c.name {
+                    self.disconnect();
                 }
+                self.refresh_creds();
+                self.recheck(&c.name);
+                self.ok(format!("Logged out of {} (client secret kept; Enter to log in again)", c.name));
             }
-            KeyCode::Char('x') => {
-                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
-                    cfg::secret_del(&c.name, "tokens");
-                    cfg::secret_del(&c.name, "api_key");
-                    if self.connecting == c.name {
-                        self.jobs.cancel(Slot::Connect);
-                    }
-                    if self.cfg.active == c.name {
-                        self.disconnect();
-                    }
-                    self.refresh_creds();
-                    self.ok(format!("Logged out of {} (client secret kept; Enter to log in again)", c.name));
-                }
+            (KeyCode::Char('s'), Some(c)) => match self.scopes.get(&c.name) {
+                _ if c.auth == "apikey" => self.ok("Permissions inherited from user role"),
+                Some(sc) if sc.is_empty() => self.ok("The Server granted no scopes"),
+                Some(sc) => self.modal = Modal::Scopes(conns::Scopes::new(&c.name, sc)),
+                None => self.fail("Granted scopes are unknown: log in (l) to record them"),
+            },
+            (KeyCode::Char('D'), Some(c)) => {
+                let mut p = Pick::new(format!("Delete connection '{}' and its stored credentials?", c.name), vec![("Yes, delete".into(), "y".into()), ("No".into(), "n".into())], PickKind::DeleteConn(c.name));
+                p.sel = 1;
+                self.modal = Modal::Pick(p);
             }
-            KeyCode::Char('D') => {
-                if let Some(c) = self.cfg.connections.get(self.conn_sel).cloned() {
-                    let mut p = Pick::new(format!("Delete connection '{}' and its stored credentials?", c.name), vec![("Yes, delete".into(), "y".into()), ("No".into(), "n".into())], PickKind::DeleteConn(c.name));
-                    p.sel = 1;
-                    self.modal = Modal::Pick(p);
-                }
-            }
-            _ => {
-                self.global(k);
-            }
+            _ => {}
+        }
+    }
+
+    fn copy_scope(&mut self, name: &str) {
+        match agent::copy(name) {
+            Ok(()) => self.ok(format!("Copied {name}")),
+            Err(e) => self.fail(e),
         }
     }
 
     fn new_conn_form(&mut self) {
-        let f = |l: &str, v: &str, secret| Field { label: l.into(), val: v.into(), secret };
         self.modal = Modal::Form(Form {
             title: "New Redmine connection".into(),
-            help: "OAuth (Redmine 6.1+): take the client ID and secret from Administration → Applications; the redirect URI there is http://127.0.0.1:53682/callback (loopback) or urn:ietf:wg:oauth:2.0:oob (oob: you paste the code). The secret is needed too, unless the application was made non-confidential. The scopes are found out at login.\nAPI key (older Redmine): My account → API access key.\nEnter = next/submit, Tab = next, Ctrl+A = advanced (scopes, port), Esc = cancel.".into(),
+            help: "OAuth (Redmine 6.1+): the client ID and secret are in Administration → Applications; the secret may stay empty for an application made non-confidential. API key (older Redmine): My account → API access key.\n←→ change a choice, Ctrl+A advanced settings. Enter on the last field saves and connects.".into(),
             fields: vec![
-                f("Name", "", false),
-                f("URL (https://…)", "https://", false),
-                f("Auth (oauth|apikey)", "oauth", false),
-                f("API key", "", true),
-                f("OAuth client ID", "", false),
-                f("OAuth client secret", "", true),
-                f("Scopes (empty = auto)", "", false),
-                f("Redirect port", "53682", false),
-                f("Redirect (loopback|oob)", "loopback", false),
+                Field::text("Name", ""),
+                Field::text("Server URL", "https://"),
+                Field::choice("Authentication", &[AUTH_OAUTH, AUTH_KEY]),
+                Field::secret("API key"),
+                Field::text("OAuth client ID", ""),
+                Field::secret("OAuth client secret"),
+                Field::choice("Redirect method", &[LOOPBACK, OOB]),
+                Field::text("Scopes (empty = auto)", ""),
+                Field::text("Callback port", &cfg::DEFAULT_PORT.to_string()),
+                Field::choice("Authorization only", &["No", APP_PAGE]),
             ],
             sel: 0,
             kind: FormKind::NewConn { advanced: false },
@@ -1867,41 +2006,34 @@ impl App {
 
     fn submit_conn(&mut self, f: &Form) -> Result<String, String> {
         let v = |i: usize| f.fields[i].val.trim().to_string();
-        let auth = v(2);
         self.cfg.sync()?;
-        let mut c = Conn { auth: auth.clone(), ..cfg::new_conn(&self.cfg, &v(0), &v(1))? };
+        let mut c = cfg::new_conn(&self.cfg, &v(0), &v(1))?;
         let name = c.name.clone();
-        match auth.as_str() {
-            "apikey" => {
-                if v(3).is_empty() {
-                    return Err("API key required".into());
-                }
-                cfg::secret_set(&name, "api_key", &v(3))?;
+        if v(2) == AUTH_KEY {
+            c.auth = "apikey".into();
+            if v(3).is_empty() {
+                return Err("API key required".into());
             }
-            "oauth" => {
-                if v(4).is_empty() {
-                    return Err("OAuth needs a client ID".into());
-                }
-                c.client_id = v(4);
-                c.scopes = auth::parse_scopes(&v(6))?;
-                c.port = v(7).parse().map_err(|_| "bad port")?;
-                (c.oob, c.passive) = match v(8).as_str() {
-                    "oob" => (true, false),
-                    "authorize" => (false, true),
-                    "authorize-oob" => (true, true),
-                    "loopback" | "" => (false, false),
-                    _ => return Err("redirect must be loopback, oob, authorize or authorize-oob".into()),
-                };
-                if !v(5).is_empty() {
-                    cfg::secret_set(&name, "client_secret", &v(5))?;
-                }
+            cfg::secret_set(&name, "api_key", &v(3))?;
+        } else {
+            c.auth = "oauth".into();
+            if v(4).is_empty() {
+                return Err("OAuth needs a client ID".into());
             }
-            _ => return Err("auth must be oauth or apikey".into()),
+            c.client_id = v(4);
+            c.oob = v(6) == OOB;
+            c.scopes = auth::parse_scopes(&v(7))?;
+            c.port = if c.oob { cfg::DEFAULT_PORT } else { v(8).parse().map_err(|_| "bad callback port")? };
+            c.passive = v(9) == APP_PAGE;
+            if !v(5).is_empty() {
+                cfg::secret_set(&name, "client_secret", &v(5))?;
+            }
         }
-        self.cfg.connections.push(c);
+        self.cfg.connections.push(c.clone());
         self.cfg.save()?;
         self.refresh_creds();
         self.conn_sel = self.cfg.connections.len() - 1;
+        self.checker.check(&c, true);
         Ok(name)
     }
 
@@ -2151,7 +2283,7 @@ impl App {
 
     fn key_agents(&mut self, k: KeyEvent) {
         if k.code == KeyCode::Esc {
-            self.view = if self.client.is_some() { View::Issues } else { View::Conns };
+            self.view = View::Issues;
         } else if k.code == KeyCode::Enter {
             if let Some((a, _)) = self.arows(None).get(self.arow_sel).cloned() {
                 if a.conn == self.cfg.active { self.open_issue(a.issue_id, false) } else { self.fail("Association belongs to another connection; switch connection first") }
@@ -2307,9 +2439,60 @@ impl App {
                 Err(e) => self.fail(e),
             };
         }
+        if let (KeyCode::Char('y'), true, Modal::Form(f)) = (k.code, k.modifiers.contains(KeyModifiers::CONTROL), &self.modal)
+            && let Some(uri) = f.redirect_uri()
+        {
+            return match agent::copy(&uri) {
+                Ok(_) => self.ok("Redirect URI copied"),
+                Err(e) => self.fail(e),
+            };
+        }
         let m = std::mem::replace(&mut self.modal, Modal::None);
         match m {
             Modal::None => {}
+            Modal::Scopes(mut v) => {
+                let rows = v.rows();
+                let last = rows.len().saturating_sub(1);
+                let mut close = false;
+                match k.code {
+                    KeyCode::Down => v.sel = (v.sel + 1).min(last),
+                    KeyCode::Up => v.sel = v.sel.saturating_sub(1),
+                    KeyCode::PageDown => v.sel = (v.sel + 10).min(last),
+                    KeyCode::PageUp => v.sel = v.sel.saturating_sub(10),
+                    KeyCode::Esc if v.filtering || !v.filter.is_empty() => {
+                        v.filtering = false;
+                        v.filter.clear();
+                        v.sel = 0;
+                    }
+                    KeyCode::Esc => close = true,
+                    KeyCode::Enter if v.filtering => v.filtering = false,
+                    KeyCode::Backspace if v.filtering => {
+                        v.filter.pop();
+                        v.sel = 0;
+                    }
+                    KeyCode::Char(c) if v.filtering => {
+                        v.filter.push(c);
+                        v.sel = 0;
+                    }
+                    KeyCode::Char('j') => v.sel = (v.sel + 1).min(last),
+                    KeyCode::Char('k') => v.sel = v.sel.saturating_sub(1),
+                    KeyCode::Char('/') => v.filtering = true,
+                    KeyCode::Enter | KeyCode::Char(' ') => match rows.get(v.sel) {
+                        Some(Row::Module { name, .. }) => v.toggle(name),
+                        Some(Row::Scope(s)) => self.copy_scope(s),
+                        None => {}
+                    },
+                    KeyCode::Char('y') => {
+                        if let Some(Row::Scope(s)) = rows.get(v.sel) {
+                            self.copy_scope(s);
+                        }
+                    }
+                    _ => {}
+                }
+                if !close {
+                    self.modal = Modal::Scopes(v);
+                }
+            }
             Modal::Help(mut h) => {
                 if h.key(k) {
                     self.modal = Modal::Help(h);
@@ -2347,12 +2530,19 @@ impl App {
                     self.modal = Modal::Form(f);
                 }
                 KeyCode::Enter => self.submit_form(f),
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if !f.fields[f.sel].choices.is_empty() => {
+                    f.fields[f.sel].turn(if k.code == KeyCode::Left { -1 } else { 1 });
+                    self.modal = Modal::Form(f);
+                }
+                KeyCode::Backspace | KeyCode::Char(_) if !f.fields[f.sel].choices.is_empty() && !k.modifiers.contains(KeyModifiers::CONTROL) => self.modal = Modal::Form(f),
                 KeyCode::Backspace => {
                     f.fields[f.sel].val.pop();
                     self.modal = Modal::Form(f);
                 }
                 KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    f.fields[f.sel].val.clear();
+                    if f.fields[f.sel].choices.is_empty() {
+                        f.fields[f.sel].val.clear();
+                    }
                     self.modal = Modal::Form(f);
                 }
                 KeyCode::Char('a') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2717,7 +2907,7 @@ impl App {
                 self.modal = Modal::Form(Form {
                     title: "Scopes of the application".into(),
                     help: "Permission names ticked in the application, separated by spaces, e.g. view_issues edit_issues. All of them must be ticked there. Enter = log in, Esc = cancel.".into(),
-                    fields: vec![Field { label: "Scopes".into(), val: String::new(), secret: false }],
+                    fields: vec![Field::text("Scopes", "")],
                     sel: 0,
                     kind: FormKind::Scopes(c),
                 });
@@ -2740,6 +2930,7 @@ impl App {
                         return self.fail(e);
                     }
                     self.refresh_creds();
+                    self.checker.forget(&name);
                     self.conn_sel = 0;
                     self.ok(format!("Deleted {name}"));
                 }
@@ -2799,7 +2990,7 @@ impl App {
                 let size = v.next().and_then(|x| x.parse().ok());
                 let name = safe_name(v.next().unwrap_or(""), id);
                 let home = std::env::var("HOME").unwrap_or_default();
-                self.modal = Modal::Form(Form { title: "Download attachment".into(), help: "Choose where to save it. Existing files are never overwritten.".into(), fields: vec![Field { label: "Save to".into(), val: format!("{home}/Downloads/{name}"), secret: false }], sel: 0, kind: FormKind::Download { name, id, size } });
+                self.modal = Modal::Form(Form { title: "Download attachment".into(), help: "Choose where to save it. Existing files are never overwritten.".into(), fields: vec![Field::text("Save to", &format!("{home}/Downloads/{name}"))], sel: 0, kind: FormKind::Download { name, id, size } });
             }
         }
     }
@@ -3092,20 +3283,33 @@ mod tests {
 
     #[test]
     fn a_new_connection_form_walks_only_the_fields_of_the_chosen_auth() {
-        let form = |auth: &str, sel, advanced| Form {
-            title: String::new(),
-            help: String::new(),
-            fields: (0..9).map(|i| Field { label: String::new(), val: if i == 2 { auth.into() } else { String::new() }, secret: false }).collect(),
-            sel,
-            kind: FormKind::NewConn { advanced },
+        let form = |auth: &str, redirect: &str, sel, advanced| {
+            let mut fields: Vec<Field> = (0..10).map(|_| Field::text("", "")).collect();
+            fields[2].val = auth.into();
+            fields[6].val = redirect.into();
+            fields[8].val = "4000".into();
+            Form { title: String::new(), help: String::new(), fields, sel, kind: FormKind::NewConn { advanced } }
         };
-        let walk = |auth, adv| (0..9).filter(|&i| form(auth, 0, adv).shown(i)).collect::<Vec<_>>();
-        assert_eq!(walk("apikey", true), [0, 1, 2, 3]);
-        assert_eq!(walk("oauth", false), [0, 1, 2, 4, 5, 8]);
-        assert_eq!(walk("oauth", true), [0, 1, 2, 4, 5, 6, 7, 8]);
+        let walk = |auth, redirect, adv| (0..10).filter(|&i| form(auth, redirect, 0, adv).shown(i)).collect::<Vec<_>>();
+        assert_eq!(walk(AUTH_KEY, LOOPBACK, true), [0, 1, 2, 3]);
+        assert_eq!(walk(AUTH_OAUTH, LOOPBACK, false), [0, 1, 2, 4, 5, 6]);
+        assert_eq!(walk(AUTH_OAUTH, LOOPBACK, true), [0, 1, 2, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(walk(AUTH_OAUTH, OOB, true), [0, 1, 2, 4, 5, 6, 7, 9], "no callback port out of band");
         // from the last shown field the next one is the first: Enter submits there
-        assert_eq!((form("apikey", 3, false).step(1), form("oauth", 8, false).step(1), form("oauth", 5, true).step(1)), (0, 0, 6));
-        assert_eq!((form("oauth", 4, false).step(-1), form("oauth", 0, false).step(-1)), (2, 8));
+        assert_eq!((form(AUTH_KEY, LOOPBACK, 3, false).step(1), form(AUTH_OAUTH, LOOPBACK, 6, false).step(1), form(AUTH_OAUTH, LOOPBACK, 6, true).step(1)), (0, 0, 7));
+        assert_eq!(form(AUTH_OAUTH, LOOPBACK, 0, false).redirect_uri().as_deref(), Some("http://127.0.0.1:4000/callback"));
+        assert_eq!(form(AUTH_OAUTH, OOB, 0, false).redirect_uri().as_deref(), Some(cfg::OOB_REDIRECT));
+        assert_eq!(form(AUTH_KEY, LOOPBACK, 0, false).redirect_uri(), None);
+    }
+
+    #[test]
+    fn a_choice_field_goes_round_its_values() {
+        let mut f = Field::choice("Authentication", &[AUTH_OAUTH, AUTH_KEY]);
+        assert_eq!(f.val, AUTH_OAUTH);
+        f.turn(-1);
+        assert_eq!(f.val, AUTH_KEY);
+        f.turn(1);
+        assert_eq!(f.val, AUTH_OAUTH);
     }
 
     #[test]
