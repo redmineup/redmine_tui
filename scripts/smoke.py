@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end smoke: mock Redmine on localhost, real TUI in a pty (API-key auth, macOS keychain)."""
-import json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse
+import json, os, pty, re, select, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "stand"))
@@ -211,8 +211,34 @@ while time.time() - t0 < 20 and not seen("Printer on fire"): pump(0.3)
 check(seen("Printer on fire") and not seen("Agent"), "standalone: config fallback is $HOME/.config/redmine-tui")
 check(not os.path.exists(herdr_calls), "standalone: the herdr binary is still never run")
 send("Q", 0.5)
-# extension Screens, a Scope and a Move (ADR-0016): the agile extension registered in the config dir, standalone mode
+# slow and failing Server (ADR-0019): the mock delays or refuses one path at a time
+def delay(path, s=0, status=None):
+    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{port}/__delay?" + urllib.parse.urlencode(dict(path=path, s=s, **({"status": status} if status else {})))).read()
 os.waitpid(pid, 0)
+env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
+env.update(REDMINE_TUI_CONFIG_DIR=cfgdir, TERM="xterm-256color", PATH=f"{fakebin}:{os.environ['PATH']}")
+delay("/users/current.json", 3)
+out = b""
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(exe, [exe], env)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0)); ROWS = 40
+pump(1.0); send("?", 0.6); check(seen("Help"), "slow: keys work while connecting"); send("\x1b", 0.3)
+check(seen("Connectingto"), "slow: the header says it is connecting")
+delay("/users/current.json"); pump(3.5)
+check(seen("Printer on fire") and seen("Steps"), "slow: the list and the first issue arrive")
+delay("/issues/2.json", 3)
+send("j", 0.8); check(seen("#2Plainbug") and seen("loadingfullissue"), "slow: the list's summary shows at once")
+send("\t", 0.4); send("s", 0.4); check(seen("Loading#2") and not seen("Changestatus"), "slow: nothing is changed from a summary"); send("\t", 0.4)
+send("k", 3.5); check(seen("Steps") and not seen("loadingfullissue"), "slow: the late answer for #2 does not replace #1")
+delay("/issues/2.json")
+delay("/issues.json", 0, 500); send("r", 1.0)
+check(seen("Refreshfailed") and seen("STALE") and seen("Plain bug"), "failing: a refused refresh keeps the list")
+delay("/issues.json"); send("r", 1.0); check(not seen("STALE") and not seen("Refreshfailed"), "failing: r retries")
+delay("/issues.json", 8); send("r", 0.5); check(seen("Loadingissues"), "slow: the header says the list is loading")
+t0 = time.time(); send("Q", 0.3); os.waitpid(pid, 0); check(time.time() - t0 < 3, "slow: quit does not wait for the Server")
+delay("/issues.json")
+# extension Screens, a Scope and a Move (ADR-0016): the agile extension registered in the config dir, standalone mode
 agile = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "extensions", "agile", "agile"))
 reg = subprocess.run([exe, "--profile", "operator", "ext", "register", "agile", agile], capture_output=True, env=dict(os.environ, REDMINE_TUI_CONFIG_DIR=cfgdir), text=True)
 check(reg.returncode == 0, "agile extension registers: " + reg.stderr[:200])

@@ -1,7 +1,7 @@
 use crate::auth::{self, Tokens};
 use crate::cfg::{self, Conn};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -38,7 +38,7 @@ enum Cred {
 pub struct Client {
     pub conn: Conn,
     agent: ureq::Agent,
-    cred: RefCell<Cred>,
+    cred: Mutex<Cred>,
 }
 
 /// HTTPS only; plain http just for a loopback host with `allow_http`.
@@ -95,16 +95,22 @@ impl Client {
             .timeout(Duration::from_secs(25))
             .redirects(0)
             .build();
-        Ok(Client { conn: conn.clone(), agent, cred: RefCell::new(cred) })
+        Ok(Client { conn: conn.clone(), agent, cred: Mutex::new(cred) })
     }
 
     fn base(&self) -> &str {
         self.conn.url.trim_end_matches('/')
     }
 
-    fn refresh(&self) -> Result<(), Err> {
-        let mut c = self.cred.borrow_mut();
-        if let Cred::Oauth { tokens, secret, from } = &mut *c {
+    fn cred(&self) -> MutexGuard<'_, Cred> {
+        self.cred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replaces the access token `old`. The lock is held over the request, so concurrent reads refresh once: Redmine
+    /// revokes a refresh token when it is used.
+    fn refresh(&self, old: &str) -> Result<(), Err> {
+        let mut c = self.cred();
+        if let Cred::Oauth { tokens, secret, from } = &mut *c && tokens.access == old {
             let n = auth::refresh(&self.conn, secret.as_deref(), tokens).map_err(|e| Err::Auth(format!("{e}; run 'auth login' to log in again")))?;
             match from {
                 cfg::Source::Keyring => {
@@ -120,19 +126,19 @@ impl Client {
     }
 
     fn fresh(&self) -> Result<(), Err> {
-        let due = matches!(&*self.cred.borrow(), Cred::Oauth { tokens, .. } if tokens.expires_at != 0 && cfg::now() + 60 > tokens.expires_at);
-        if due { self.refresh() } else { Ok(()) }
+        let due = match &*self.cred() {
+            Cred::Oauth { tokens, .. } if tokens.expires_at != 0 && cfg::now() + 60 > tokens.expires_at => Some(tokens.access.clone()),
+            _ => None,
+        };
+        due.map_or(Ok(()), |old| self.refresh(&old))
     }
 
-    fn with_auth(&self, r: ureq::Request) -> ureq::Request {
-        match &*self.cred.borrow() {
-            Cred::Key(k) => r.set("X-Redmine-API-Key", k),
-            Cred::Oauth { tokens, .. } => r.set("Authorization", &format!("Bearer {}", tokens.access)),
+    /// Signs `r`; also returns the OAuth access token it used.
+    fn with_auth(&self, r: ureq::Request) -> (ureq::Request, Option<String>) {
+        match &*self.cred() {
+            Cred::Key(k) => (r.set("X-Redmine-API-Key", k), None),
+            Cred::Oauth { tokens, .. } => (r.set("Authorization", &format!("Bearer {}", tokens.access)), Some(tokens.access.clone())),
         }
-    }
-
-    fn is_oauth(&self) -> bool {
-        matches!(&*self.cred.borrow(), Cred::Oauth { .. })
     }
 
     fn send(&self, method: &str, url: &str, q: &[(&str, String)], body: Body) -> Result<ureq::Response, Err> {
@@ -142,7 +148,8 @@ impl Client {
     fn send_as(&self, method: &str, url: &str, q: &[(&str, String)], body: Body, accept: &str, timeout: Option<Duration>) -> Result<ureq::Response, Err> {
         for attempt in 0..2 {
             self.fresh()?;
-            let mut r = self.with_auth(self.agent.request(method, url)).set("Accept", accept);
+            let (r, token) = self.with_auth(self.agent.request(method, url));
+            let mut r = r.set("Accept", accept);
             if let Some(t) = timeout {
                 r = r.timeout(t);
             }
@@ -159,7 +166,7 @@ impl Client {
             };
             match res {
                 Ok(x) => return Ok(x),
-                Err(ureq::Error::Status(401, _)) if attempt == 0 && self.is_oauth() => self.refresh()?, // 401: not processed, safe to retry
+                Err(ureq::Error::Status(401, _)) if attempt == 0 && token.is_some() => self.refresh(token.as_deref().unwrap_or(""))?, // 401: not processed, safe to retry
                 Err(ureq::Error::Status(c, resp)) => return Err(Err::Http(c, err_text(resp))),
                 Err(ureq::Error::Transport(t)) => {
                     use ureq::ErrorKind::*;
@@ -310,7 +317,7 @@ mod tests {
                 String::from_utf8_lossy(&buf[..n]).into_owned()
             });
             let conn: Conn = toml::from_str(&format!("name = \"c\"\nurl = \"{url}\"\nauth = \"x\"\nallow_http = true\n")).unwrap();
-            let client = Client { conn, agent: ureq::AgentBuilder::new().redirects(0).build(), cred: RefCell::new(cred) };
+            let client = Client { conn, agent: ureq::AgentBuilder::new().redirects(0).build(), cred: Mutex::new(cred) };
             let mut out = vec![];
             assert_eq!(client.stream("/attachments/download/31", &mut out).unwrap(), 3);
             let req = server.join().unwrap();

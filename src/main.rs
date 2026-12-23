@@ -12,6 +12,7 @@ mod discovery;
 mod ext;
 mod help;
 mod herdr_env;
+mod jobs;
 mod memberships;
 mod ops;
 mod output;

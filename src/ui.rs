@@ -105,7 +105,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         h.push(Span::styled("not connected ", Style::default().fg(YELLOW)));
     }
     h.push(Span::styled(format!("· {view} "), dim()));
-    if let Some(b) = &app.busy {
+    if let Some(b) = app.busy.clone().or_else(|| app.loading()) {
         h.push(Span::styled(format!("⏳ {b}"), Style::default().fg(YELLOW)));
     }
     f.render_widget(Paragraph::new(Line::from(h)), head);
@@ -631,6 +631,12 @@ fn detail(f: &mut Frame, a: Rect, app: &App) {
     f.render_widget(block, body);
     let width = inner.width as usize;
     let mut l: Vec<Line> = vec![];
+    if d.partial {
+        l.push(match &app.detail_err {
+            Some((id, e)) if *id == d.id => Line::from(Span::styled(format!("#{id}: {e} (r retries)"), Style::default().fg(RED))),
+            _ => Line::from(Span::styled("loading full issue…", dim())),
+        });
+    }
     match d.tab {
         0 => {
             l.push(Line::from(Span::styled(format!("{} · {} · {} · {}", s(&i["project"]["name"]), s(&i["tracker"]["name"]), s(&i["status"]["name"]), s(&i["priority"]["name"])), bold())));
