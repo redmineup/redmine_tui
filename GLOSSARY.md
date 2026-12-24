@@ -316,7 +316,7 @@ A read-only view an **Extension executable** declares (`screens` in its `command
 _Avoid_: page, dashboard, report
 
 **Board**:
-The kind of Screen that shows Issues in columns; each item may carry a short badge and a **Board color**. Items can be moved by a **Move** the extension declares.
+The kind of Screen that shows Issues in columns; each item may carry a short badge and a **Board color**. Items can be moved by a **Move** the extension declares. A column the user or the extension has folded shows only its title and count.
 _Avoid_: Kanban (the Agile plugin's word)
 
 **Series**:
@@ -328,7 +328,7 @@ A named set of a Project's Issues that an **Extension executable** declares (tit
 _Avoid_: filter (a Scope is chosen from a declared list), group
 
 **Move**:
-A change of an Issue that an extension declares for a Board (to another column) or a Scope (to another choice): a write command that takes the Issue and the target value. The TUI asks for confirmation, writes under the `developer` Profile, never retries an unanswered write and shows the reloaded Server copy (ADR-0012).
+A change of an Issue that an extension declares for a Board (to another column) or a Scope (to another choice): a write command that takes the Issue and the target value. A Board Move may also set the card's place among the cards of a column. The TUI writes without asking, under the `developer` Profile, never retries an unanswered write and shows the reloaded Server copy (ADR-0012).
 _Avoid_: drag, transition
 
 ### Deferred (decided, not built)

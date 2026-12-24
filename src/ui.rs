@@ -737,6 +737,7 @@ fn modal(f: &mut Frame, app: &App) {
     }
     match &app.modal {
         Modal::None => {}
+        Modal::CardMenu(m) => crate::screens_ui::menu(f, app, m),
         Modal::Help(h) => crate::help::draw(f, app, h),
         Modal::Scopes(v) => crate::conns_ui::scopes(f, app, v),
         Modal::Wait(t) => {

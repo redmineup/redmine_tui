@@ -411,40 +411,31 @@ fn the_sprint_scope_lists_choices_and_marks_labels_untrusted() {
 }
 
 #[test]
-fn the_board_puts_sprint_issues_in_status_columns() {
+fn the_board_shows_only_the_statuses_its_cards_have_or_may_move_to() {
     let st = stand();
-    let plain = st
+    let r = st
         .ext(
             "readonly",
             "agile.board",
             json!({"project": "1", "scope": "1"}),
         )
         .result();
-    assert!(
-        plain["columns"][2]["items"][0]["color"].is_null(),
-        "colors cost one read per card: off unless asked"
-    );
-    let reads = st
-        .gets()
-        .iter()
-        .filter(|g| g.0.contains("agile_data"))
-        .count();
-    assert_eq!(reads, 0);
-    let r = st
-        .ext(
-            "readonly",
-            "agile.board",
-            json!({"project": "1", "scope": "1", "colors": true}),
-        )
-        .result();
     let cols = r["columns"].as_array().unwrap();
-    assert_eq!(cols.len(), 4);
-    let closed = cols.iter().find(|c| c["title"] == "Closed").unwrap();
-    let item = &closed["items"][0];
+    let titles: Vec<_> = cols.iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(
+        titles,
+        ["New", "In Progress", "Resolved"],
+        "no card is or can be Closed"
+    );
+    let new = &cols[0];
+    assert_eq!(new["collapsed"], false);
+    assert_eq!(new["value"], "1");
+    let item = &new["items"][0];
     assert_eq!(item["id"], 1);
     assert_eq!(item["badge"], "5");
     assert_eq!(item["color"], "blue");
-    assert_eq!(closed["value"], "3");
+    assert!(item["kind"].is_string() && item["targets"].is_array());
+    assert!(r["subtitle"].as_str().unwrap().contains("0/1 done"));
     assert!(
         r["untrusted"]
             .as_array()
@@ -477,10 +468,19 @@ fn charts_are_computed_from_the_history_and_say_so() {
     let cf = s.ext("readonly", "agile.cumulative_flow", args).result();
     assert_eq!(cf["series"][0]["style"], "area");
     let v = s
-        .ext("readonly", "agile.velocity", json!({"project": "1"}))
+        .ext(
+            "readonly",
+            "agile.velocity",
+            json!({"project": "1", "scope": "1"}),
+        )
         .result();
-    assert_eq!(v["series"][1]["name"], "Completed");
-    assert_eq!(v["x"].as_array().unwrap().len(), 2);
+    assert_eq!(v["x"].as_array().unwrap().len(), 14, "one point per day");
+    let (added, burned) = (&v["series"][0]["values"], &v["series"][1]["values"]);
+    assert_eq!(v["series"][0]["name"], "Added");
+    assert_eq!(added[3].as_f64(), Some(3.0), "901 enters on 01-08");
+    assert_eq!(burned[7].as_f64(), Some(5.0), "issue 1 closes on 01-12");
+    assert_eq!(burned[10].as_f64(), Some(3.0), "901 closes on 01-15");
+    assert_eq!(v["series"].as_array().unwrap().len(), 2, "nothing reverted");
 }
 
 #[test]
@@ -517,4 +517,45 @@ fn moves_are_writes_that_report_verified_and_the_server_refusal() {
         json!({"id": 3, "value": "2"}),
     );
     assert_eq!(o.code, 14, "{}", o.stderr);
+}
+
+/// The order of a column is the Agile position: a move with `order` renumbers it, as the plugin's board does.
+#[test]
+fn a_move_with_an_order_saves_the_positions() {
+    let s = stand();
+    let in_sprint = s.ext(
+        "developer",
+        "agile.move_sprint",
+        json!({"id": 2, "value": "1"}),
+    );
+    assert_eq!(in_sprint.result()["verified"], true);
+    let in_progress = || -> Vec<i64> {
+        let r = s
+            .ext(
+                "readonly",
+                "agile.board",
+                json!({"project": "1", "scope": "1"}),
+            )
+            .result();
+        let cols = r["columns"].as_array().unwrap();
+        let col = cols.iter().find(|c| c["title"] == "In Progress").unwrap();
+        let items = col["items"].as_array().unwrap();
+        items.iter().map(|i| i["id"].as_i64().unwrap()).collect()
+    };
+    let place = |order: &str| {
+        s.ext(
+            "developer",
+            "agile.move_status",
+            json!({"id": 1, "value": "2", "order": order}),
+        )
+    };
+    // From another column: the status changes and the card lands where it was put.
+    let m = place("1,2").result();
+    assert_eq!(m["verified"], true, "{m}");
+    assert_eq!(in_progress(), [1, 2]);
+    // Within the column: only the order changes.
+    let m = place("2,1").result();
+    assert_eq!(m["position"], 1, "{m}");
+    assert_eq!(in_progress(), [2, 1]);
+    assert_ne!(place("2").code, 0, "the moved card must be in its order");
 }

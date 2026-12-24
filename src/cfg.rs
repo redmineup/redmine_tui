@@ -44,6 +44,9 @@ pub struct Cfg {
     /// Width of the issue list as a percentage of the body (dragged with the mouse).
     #[serde(default = "d_split")]
     pub split: u16,
+    /// Board column widths set by dragging a border, keyed `connection/column value`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub board_widths: std::collections::BTreeMap<String, u16>,
     /// Where secrets are stored: `file` for `secrets.json` in the config dir, anything else the OS credential store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<String>,
@@ -69,7 +72,7 @@ fn d_budget() -> usize {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { active: String::new(), connections: vec![], recent_messages: d_recent(), context_budget: d_budget(), fixed_page_size: None, text_format: d_fmt(), split: d_split(), secrets: None, env_conn: None }
+        Cfg { active: String::new(), connections: vec![], recent_messages: d_recent(), context_budget: d_budget(), fixed_page_size: None, text_format: d_fmt(), split: d_split(), board_widths: Default::default(), secrets: None, env_conn: None }
     }
 }
 

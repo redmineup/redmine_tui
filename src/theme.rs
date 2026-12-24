@@ -6,6 +6,8 @@ use ratatui::style::Color;
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 /// Background of modals; also the text on an `ACCENT` fill.
 pub const PANEL: Color = Color::Rgb(24, 24, 37);
+/// A card on a Board; its Board color is mixed into it.
+pub const CARD: Color = Color::Rgb(30, 30, 46);
 /// Footer, group rows and code.
 pub const SURFACE0: Color = Color::Rgb(49, 50, 68);
 /// Active chips and the cursor row of a pane without focus.

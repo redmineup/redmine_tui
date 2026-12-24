@@ -81,6 +81,9 @@ pub struct RestRule {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct MoveDecl {
     pub command: String,
+    /// Cards keep an order: a Board Move may then also carry `order`, the target column's ids as dropped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered: bool,
 }
 
 /// A read-only view the TUI draws (ADR-0016): `kind` is `board` or `series`, `command` a read command of the same

@@ -55,11 +55,13 @@ REST = [
     {"method": "DELETE", "path": "/projects/:id/agile_sprints/:id.json"},
     {"method": "GET", "path": "/issues/:id/agile_data.json"},
     {"method": "PUT", "path": "/issues/:id.json",
-     "body": ["issue.agile_data_attributes.story_points", "issue.agile_data_attributes.agile_sprint_id", "issue.agile_color_attributes.color", "issue.status_id"]},
-    {"method": "GET", "path": "/issues/:id.json"},
+     "body": ["issue.agile_data_attributes.story_points", "issue.agile_data_attributes.agile_sprint_id", "issue.agile_color_attributes.color", "issue.status_id",
+              "issue.agile_data_attributes.position"]},
+    {"method": "GET", "path": "/issues/:id.json", "query": ["include"]},
+    {"method": "GET", "path": "/issues.json", "query": ["f[]", "op[agile_sprints]", "v[agile_sprints][]", "op[status_id]", "limit", "offset"]},
     {"method": "GET", "path": "/issue_statuses.json"},
     {"method": "GET", "path": "/agile/issues_timeline.json",
-     "query": ["issue_ids[]", "fields[agile_sprint_id][values][]", "fields[status_id]", "fields[story_points]", "from", "to", "mode", "count_only", "limit", "offset", "include[]"]},
+     "query": ["issue_ids[]", "fields[agile_sprint_id][values][]", "fields[status_id]", "fields[story_points]", "fields[done_ratio]", "from", "to", "mode", "count_only", "limit", "offset", "include[]"]},
 ]
 
 CMDS = [
@@ -107,29 +109,34 @@ CMDS = [
 ]
 
 SCREEN_ARGS = [PROJECT, {"name": "scope", "type": "string", "required": False, "description": "sprint id (the selected Scope value)"}]
-BOARD_ARGS = SCREEN_ARGS + [{"name": "colors", "type": "boolean", "required": False, "description": "read the color of every card (one request per card: slow on a big sprint)"}]
+BOARD_ARGS = SCREEN_ARGS + [{"name": "colors", "type": "boolean", "required": False, "description": "show card colors (default true)"}]
 MOVE_ARGS = [{"name": "id", "type": "integer", "required": True, "description": "issue id"},
              {"name": "value", "type": "string", "required": True, "description": "target: a status id (agile.move_status) or a sprint id (agile.move_sprint)"}]
 CMDS += [
     cmd("sprint_scope", "The sprints of a project as the choices of a Scope: value, label, hint", "read", [PROJECT],
         caveats=["Active sprints first, then open, then closed; shared sprints are included. Labels are Untrusted content."]),
-    cmd("move_status", "Move an issue to a status (a board column); the Server's workflow decides", "write", MOVE_ARGS,
-        caveats=["value is a status id. The Server may refuse the transition (`rejected_by_server`); read `verified`: the re-read of the issue."]),
+    cmd("move_status", "Move an issue to a status (a board column) and, with order, to a place in it; the Server's workflow decides", "write",
+        MOVE_ARGS + [{"name": "order", "type": "string", "required": False,
+                      "description": "comma separated issue ids of the column, top first, the moved one included; saved as Agile positions"}],
+        caveats=["value is a status id. The Server may refuse the transition (`rejected_by_server`); read `verified`: the re-read of the issue.",
+                 "order writes the position of every listed issue whose position differs (one PUT each), as the plugin's board renumbers a column; "
+                 "`mismatched: [position]` means the order was not saved in full."]),
     cmd("move_sprint", "Move an issue to a sprint (what agile.card_set does with sprint_id)", "write", MOVE_ARGS,
         caveats=["value is a sprint id shared with the issue's project; read `verified`."]),
-    cmd("board", "Screen: the issues of a sprint in columns by status, with story points (and color with colors:true)", "read", BOARD_ARGS,
-        caveats=["Columns are the Server's statuses in their order; cards come from the sprint and their current status from agile.timeline."]),
+    cmd("board", "Screen: the issues of a sprint in columns by status, with tracker, assignee, story points, progress and color", "read", BOARD_ARGS,
+        caveats=["Columns are the statuses the cards have or may move to (allowed_statuses of one card per tracker and status), not the plugin's exact workflow set.",
+                 "One request per card for its points, color and position, plus one per tracker and status."]),
     cmd("burndown", "Screen: story points remaining in a sprint per day, with the ideal line", "read", SCREEN_ARGS,
         caveats=["Computed from agile.timeline, not the plugin's chart: see README, Screens, for the method."]),
     cmd("burnup", "Screen: story points done and the scope of a sprint per day", "read", SCREEN_ARGS,
         caveats=["Computed from agile.timeline, not the plugin's chart: see README, Screens, for the method."]),
     cmd("cumulative_flow", "Screen: story points per status per day in a sprint", "read", SCREEN_ARGS,
         caveats=["Computed from agile.timeline, not the plugin's chart: see README, Screens, for the method."]),
-    cmd("velocity", "Screen: committed and completed story points of the latest sprints of the project", "read", SCREEN_ARGS,
-        caveats=["`scope` is accepted and ignored: velocity compares sprints.","Computed from agile.timeline, not the plugin's chart; at most 8 sprints, one timeline read each."]),
+    cmd("velocity", "Screen: story points added, burned and reverted in a sprint per day", "read", SCREEN_ARGS,
+        caveats=["Computed from agile.timeline, not the plugin's chart: see README, Screens, for the method."]),
 ]
 SCREENS = [
-    {"name": "board", "title": "Board", "command": "agile.board", "kind": "board", "move": {"command": "agile.move_status"}},
+    {"name": "board", "title": "Board", "command": "agile.board", "kind": "board", "move": {"command": "agile.move_status", "ordered": True}},
     {"name": "burndown", "title": "Burndown", "command": "agile.burndown", "kind": "series"},
     {"name": "burnup", "title": "Burn up", "command": "agile.burnup", "kind": "series"},
     {"name": "cumulative_flow", "title": "Cumulative flow", "command": "agile.cumulative_flow", "kind": "series"},
@@ -430,11 +437,34 @@ def move_args(args):
 
 def move_status(args):
     issue_id, status = move_args(args)
-    rest("GET", "/issues/%d/agile_data.json" % issue_id)  # a missing issue or module is the Server's refusal before anything is written
-    rest("PUT", "/issues/%d.json" % issue_id, body={"issue": {"status_id": status}})
-    now = rest("GET", "/issues/%d.json" % issue_id)["issue"]
-    got = (now.get("status") or {}).get("id")
-    return {"issue_id": issue_id, "status_id": got, "verified": got == status, **({"mismatched": ["status_id"]} if got != status else {})}
+    order = csv_ints(args["order"], "order") if args.get("order") else []
+    if order and (issue_id not in order or len(set(order)) != len(order)):
+        raise Fail("invalid_arguments", "order must list the column's issue ids once each, the moved one included")
+    # A missing issue or module is the Server's refusal before anything is written.
+    have = {i: agile_data(i).get("position") for i in order or [issue_id]}
+    issue = rest("GET", "/issues/%d.json" % issue_id)["issue"]
+    if (issue.get("status") or {}).get("id") != status:
+        rest("PUT", "/issues/%d.json" % issue_id, body={"issue": {"status_id": status}})
+        issue = rest("GET", "/issues/%d.json" % issue_id)["issue"]
+    got = (issue.get("status") or {}).get("id")
+    out = {"issue_id": issue_id, "status_id": got, "verified": got == status}
+    if got != status:
+        return {**out, "mismatched": ["status_id"]}
+    saved = True
+    for n, i in enumerate(order):
+        if have[i] == n:
+            continue
+        try:
+            rest("PUT", "/issues/%d.json" % i, body={"issue": {"agile_data_attributes": {"position": n}}})
+        except Fail:
+            if i == issue_id:
+                raise
+            saved = False  # as the plugin's board: a card the user may not edit keeps its position
+    if order:
+        out["position"] = agile_data(issue_id).get("position")
+        if not saved or out["position"] != order.index(issue_id):
+            out.update(verified=False, mismatched=["position"])
+    return out
 
 
 def move_sprint(args):
@@ -458,7 +488,7 @@ def history(sprint_id, since=None):
     """Every issue that was in the sprint, with status, story points and membership over time (agile.timeline, all pages)."""
     out, offset = [], 0
     while True:
-        query = {"fields[agile_sprint_id][values][]": [sprint_id], "fields[status_id]": "all", "fields[story_points]": "all", "mode": "events",
+        query = {"fields[agile_sprint_id][values][]": [sprint_id], "fields[status_id]": "all", "fields[story_points]": "all", "fields[done_ratio]": "all", "mode": "events",
                  "include[]": ["initial", "events", "final"], "limit": 100, "offset": offset}
         if since:
             query["from"] = since
@@ -474,18 +504,26 @@ def parse_day(v):
     return datetime.datetime.strptime(v[:10], "%Y-%m-%d").date()
 
 
-def state_at(issue, end_of_day):
-    """(in_sprint, status_id, points) of one issue at the end of a UTC day, replayed from its initial state and events."""
+def replay(issue, end_of_day):
+    """One issue's fields at the end of a UTC day, from its initial state and events; {} before it was created."""
+    if issue.get("created_on") and parse_day(issue["created_on"]) > end_of_day:
+        return {}
     st = dict(issue.get("initial") or {})
     for ev in issue.get("events") or []:
         if parse_day(ev["at"]) > end_of_day:
             break
-        for key in ("status_id", "story_points"):
+        for key in ("status_id", "story_points", "done_ratio"):
             if isinstance(ev.get(key), dict):
                 st[key] = ev[key].get("to")
         m = ev.get("sprint_member")
         if isinstance(m, dict) and "event" in m:
             st["sprint_member"] = m["event"] == "entered"
+    return st
+
+
+def state_at(issue, end_of_day):
+    """(in_sprint, status_id, points) of one issue at the end of a UTC day."""
+    st = replay(issue, end_of_day)
     return bool(st.get("sprint_member")), st.get("status_id"), st.get("story_points") or 0
 
 
@@ -560,68 +598,100 @@ def cumulative_flow(args):
 
 
 def velocity(args):
-    d = rest("GET", sprint_path(args, False), {"include_shared": 1, "limit": 100})
-    shown = sorted([x for x in d.get("sprints", []) if x.get("status") != "open"], key=lambda x: x.get("start_date") or "")[-8:]
+    """One sprint, per day: scope added, work burned and work reverted (the plugin's sprint velocity chart)."""
+    sprint_id = scope_id(args)
+    sp = rest("GET", sprint_path({**args, "sprint_id": sprint_id}))["agile_sprint"]
+    start, end, ds = days(sp)
+    issues = history(sprint_id)
     closed = {x["id"] for x in server_statuses() if x["closed"]}
-    names, scope, done = [], [], []
-    for sp in shown:
-        stop = min(parse_day(sp["end_date"]), datetime.datetime.utcnow().date())
-        issues = history(sp["id"])
-        pts = unit(issues, stop) == "story points"
-        total = dn = 0
+    pts = unit(issues, ds[-1]) == "story points"
+
+    def work(st):
+        """(member, completed, remaining) of one issue's state."""
+        if not st:
+            return False, 0, 0
+        w = weigh(st.get("story_points") or 0, pts)
+        part = 1 if st.get("status_id") in closed else (st.get("done_ratio") or 0) / 100 if pts else 0
+        return bool(st.get("sprint_member")), w * part, w * (1 - part)
+
+    added, burned, reverted = [], [], []
+    for d in ds:
+        a = b = r = 0
         for i in issues:
-            member, status, p = state_at(i, stop)
-            if member:
-                total += weigh(p, pts)
-                dn += weigh(p, pts) if status in closed else 0
-        names.append(sp["name"]); scope.append(total); done.append(dn)
-    return {"title": "Velocity", "x": names, "series": [{"name": "Scope", "values": scope, "style": "bar"}, {"name": "Completed", "values": done, "style": "bar"}],
-            "note": NOTE % "story points (issues for a sprint without points)", "untrusted": ["x"]}
+            member, done, left = work(replay(i, d))
+            was, done0, left0 = work(replay(i, d - datetime.timedelta(days=1)))
+            burn = done - done0 if member else 0
+            change = (left if member else 0) - (left0 if was else 0) + burn
+            a += max(change, 0)
+            b += max(burn, 0)
+            r += max(-burn, 0)
+        added.append(round(a, 1)); burned.append(round(b, 1)); reverted.append(round(r, 1))
+    working = sum(1 for d in ds if (end - start).days > 31 or d.weekday() < 5) or 1
+    series = [{"name": "Added", "values": added, "style": "bar"}, {"name": "Burned", "values": burned, "style": "bar"}]
+    if any(reverted):
+        series.append({"name": "Reverted", "values": reverted, "style": "bar"})
+    summary = "Per working day: closed %.1f, added %.1f; net over the sprint %.1f. " % (sum(burned) / working, sum(added) / working, sum(burned) - sum(reverted) - sum(added))
+    return {"title": "Velocity: %s" % sp["name"], "x": [d.strftime("%m-%d") for d in ds], "series": series,
+            "note": summary + NOTE % ("story points" if pts else "issues"), "untrusted": ["title"]}
 
 
-def current_statuses(ids):
-    """Current status of issues: one timeline read per 100 ids, only the `final` state (no events)."""
-    out = {}
-    for n in range(0, len(ids), 100):
-        offset = 0
-        while True:
-            query = {"issue_ids[]": ids[n:n + 100], "fields[status_id]": "all", "mode": "events", "include[]": ["final"], "limit": 100, "offset": offset}
-            t = rest("GET", "/agile/issues_timeline.json", query)
-            t = t.get("issues_timeline", t)
-            for i in t.get("issues", []):
-                out[i["id"]] = (i.get("final") or {}).get("status_id")
-            if not t.get("has_more") or t.get("next_offset") is None:
-                break
-            offset = t["next_offset"]
-    return out
+def sprint_issues(sprint_id):
+    """The issues the sprint has now, closed ones included."""
+    out, offset = [], 0
+    while True:
+        d = rest("GET", "/issues.json", {"f[]": ["agile_sprints", "status_id"], "op[agile_sprints]": "=", "v[agile_sprints][]": [sprint_id],
+                                          "op[status_id]": "*", "limit": 100, "offset": offset})
+        rows = d.get("issues", [])
+        out += rows
+        offset += len(rows)
+        if not rows or offset >= d.get("total_count", 0) or offset > 500:
+            return out
+
+
+def optional(read):
+    """A per-card read that may be refused; the board is drawn without it."""
+    try:
+        return read()
+    except Fail:
+        return {}
 
 
 def board(args):
     sprint_id = scope_id(args)
-    sp = rest("GET", sprint_path({**args, "sprint_id": sprint_id}), {"include": "issues"})["agile_sprint"]
-    cards = {i["id"]: i for i in sp.get("issues", [])}
-    status_of = current_statuses(sorted(cards))
+    sp = rest("GET", sprint_path({**args, "sprint_id": sprint_id}))["agile_sprint"]
+    cards = sprint_issues(sprint_id)
     statuses = server_statuses()
-    cols = [{"title": x["name"], "value": str(x["id"]), "items": []} for x in statuses]
-    index = {x["id"]: n for n, x in enumerate(statuses)}
-    colors = bool(args.get("colors"))
-    for iid, c in sorted(cards.items()):
-        n = index.get(status_of.get(iid))
-        if n is None:
+    # Redmine has no workflow API: ask one card of each (tracker, status) where it may go.
+    moves = {}
+    for i in cards:
+        key = ((i.get("tracker") or {}).get("id"), i["status"]["id"])
+        if key not in moves:
+            one = optional(lambda: rest("GET", "/issues/%d.json" % i["id"], {"include": "allowed_statuses"})["issue"])
+            moves[key] = [x["id"] for x in one.get("allowed_statuses") or []]
+    used = {i["status"]["id"] for i in cards} | {x for v in moves.values() for x in v}
+    used = used or {x["id"] for x in statuses if not x["closed"]}
+    cols = [{"title": x["name"], "value": str(x["id"]), "collapsed": x["closed"], "items": []} for x in statuses if x["id"] in used]
+    index = {c["value"]: c for c in cols}
+    colors = args.get("colors", True)
+    agile = {i["id"]: optional(lambda: agile_data(i["id"])) for i in cards}
+    for i in sorted(cards, key=lambda i: (agile[i["id"]].get("position") is None, agile[i["id"]].get("position") or 0, i["id"])):
+        col = index.get(str(i["status"]["id"]))
+        if col is None:
             continue
-        color = None
-        if colors:
-            try:
-                color = agile_data(iid).get("color")
-            except Fail:
-                color = None
-        item = {"id": iid, "title": c.get("subject") or "", "color": color, "meta": "%s%%" % c.get("done_ratio", 0)}
-        if c.get("story_points") is not None:
-            item["badge"] = str(c["story_points"])
-        cols[n]["items"].append(item)
-    return {"title": "Board: %s" % sp["name"], "columns": cols,
-            "note": "Cards are the sprint's issues now; columns are the Server's statuses." + (" Colors read one card at a time." if colors else " Colors are off (one read per card: pass colors:true)."),
-            "untrusted": ["title", "columns.title", "columns.items.title"]}
+        a = agile[i["id"]]
+        item = {"id": i["id"], "title": i.get("subject") or "", "color": a.get("color") if colors else None,
+                "kind": (i.get("tracker") or {}).get("name"), "meta": (i.get("assigned_to") or {}).get("name"),
+                "progress": i.get("done_ratio", 0),
+                "targets": [str(x) for x in moves.get(((i.get("tracker") or {}).get("id"), i["status"]["id"]), [])]}
+        if a.get("story_points") is not None:
+            item["badge"] = str(a["story_points"])
+        col["items"].append(item)
+    closed = {str(x["id"]) for x in statuses if x["closed"]}
+    done = sum(len(c["items"]) for c in cols if c["value"] in closed)
+    start, end = parse_day(sp["start_date"]), parse_day(sp["end_date"])
+    return {"title": "Board: %s" % sp["name"], "subtitle": "%s – %s · %d/%d done" % (start.strftime("%b %d"), end.strftime("%b %d"), done, sum(len(c["items"]) for c in cols)),
+            "columns": cols, "note": "Columns: statuses these cards have or may move to.",
+            "untrusted": ["title", "columns.title", "columns.items.title", "columns.items.kind", "columns.items.meta"]}
 
 
 DISPATCH = {"agile.sprints": sprints, "agile.sprint": sprint, "agile.sprint_create": sprint_create, "agile.sprint_update": sprint_update,
