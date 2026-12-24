@@ -15,6 +15,8 @@ pub struct ScreenDecl {
     pub command: String,
     pub kind: String,
     pub mv: Option<String>,
+    /// The Move takes the order of the cards in a column.
+    pub ordered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +51,12 @@ pub struct Item {
     pub badge: Option<String>,
     pub color: Option<String>,
     pub meta: Option<String>,
+    /// A short class of the Issue (its tracker), shown after the number.
+    pub kind: Option<String>,
+    /// Done ratio, 0 to 100.
+    pub progress: Option<u16>,
+    /// Column values this card may move to; empty when the extension does not say.
+    pub targets: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,11 +64,14 @@ pub struct Column {
     pub title: String,
     pub value: String,
     pub items: Vec<Item>,
+    /// Drawn folded until the user opens it.
+    pub collapsed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Board {
     pub title: String,
+    pub subtitle: String,
     pub columns: Vec<Column>,
     pub note: String,
 }
@@ -92,6 +103,8 @@ pub struct MoveReq {
     pub command: String,
     pub id: i64,
     pub value: String,
+    /// Ids of the target column, comma separated, when the order is to be saved.
+    pub order: Option<String>,
     pub what: String,
 }
 
@@ -113,6 +126,7 @@ fn screen_decl(ext: String, s: Screen) -> ScreenDecl {
         title: s.title,
         command: s.command,
         kind: s.kind,
+        ordered: s.mv.as_ref().is_some_and(|m| m.ordered),
         mv: s.mv.map(|m| m.command),
     }
 }
@@ -166,16 +180,24 @@ fn parse_board(v: &Value) -> Result<Board, String> {
                 badge: opt_text(&i["badge"]),
                 color: opt_text(&i["color"]),
                 meta: opt_text(&i["meta"]),
+                kind: opt_text(&i["kind"]),
+                progress: i["progress"].as_u64().map(|n| n.min(100) as u16),
+                targets: i["targets"]
+                    .as_array()
+                    .map(|a| a.iter().map(text).collect())
+                    .unwrap_or_default(),
             });
         }
         columns.push(Column {
             title: text(&c["title"]),
             value: text(&c["value"]),
             items,
+            collapsed: c["collapsed"].as_bool().unwrap_or(false),
         });
     }
     Ok(Board {
         title: text(&v["title"]),
+        subtitle: text(&v["subtitle"]),
         columns,
         note: text(&v["note"]),
     })

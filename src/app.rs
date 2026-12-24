@@ -203,9 +203,40 @@ pub enum PickKind {
     Attachment,
     Scope,
     Screen,
-    MoveColumn,
+    MoveColumn(i64),
     MoveScope(i64),
-    ConfirmMove(MoveReq),
+    CardAssignee(i64),
+}
+
+/// A column as last drawn: where it is and which card is the first one shown, from screen row `y` on.
+#[derive(Clone, Copy)]
+pub struct Drawn {
+    pub col: usize,
+    pub x: u16,
+    pub width: u16,
+    pub y: u16,
+    pub first: usize,
+}
+
+/// The menu a right click opens on a card.
+pub struct CardMenu {
+    pub id: i64,
+    pub at: (u16, u16),
+    pub sel: usize,
+    /// (label, the key that does the same on the board)
+    pub items: Vec<(&'static str, KeyCode)>,
+}
+
+/// A card held with the left button. It is found again by `id`: a reload may move it.
+#[derive(Clone, Copy)]
+pub struct CardDrag {
+    pub id: i64,
+    pub from: (u16, u16),
+    pub at: (u16, u16),
+    /// The pointer's offset inside the card.
+    pub grab: (u16, u16),
+    pub width: u16,
+    pub moved: bool,
 }
 pub struct Pick {
     pub title: String,
@@ -275,6 +306,7 @@ pub enum Modal {
     Wait(String),
     Scopes(conns::Scopes),
     Help(crate::help::Help),
+    CardMenu(CardMenu),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -306,6 +338,10 @@ pub enum Hit {
     TreeArrow(usize),
     ConnRow(usize),
     AgentRow(usize),
+    MenuRow(usize),
+    ColHead(usize),
+    Fold(usize),
+    ColBorder(usize, usize),
     Key(KeyCode),
     Page(i32),
     Divider,
@@ -353,6 +389,18 @@ pub struct ScreenState {
     pub row: usize,
     pub top: Cell<usize>,
     pub left: Cell<usize>,
+    /// Columns the user folded (true) or unfolded (false), by value.
+    pub folded: std::collections::HashMap<String, bool>,
+    /// The column a double click on its title widened, by value.
+    pub wide: Option<String>,
+    /// Where the columns were last drawn: (column, x, width).
+    pub drawn: std::cell::RefCell<Vec<Drawn>>,
+}
+
+impl ScreenState {
+    pub fn is_folded(&self, c: &screens::Column) -> bool {
+        self.folded.get(&c.value).copied().unwrap_or(c.collapsed)
+    }
 }
 
 enum OMsg {
@@ -390,7 +438,9 @@ pub struct App {
     pub ui_screens: Vec<ScreenDecl>,
     pub ui_scopes: Vec<ScopeDecl>,
     pub scr: Option<ScreenState>,
-    card_drag: Option<(usize, usize)>,
+    pub card_drag: Option<CardDrag>,
+    /// The two columns whose border is held.
+    col_drag: Option<(usize, usize)>,
     pub msg: (String, bool),
     pub busy: Option<String>,
     jobs: Jobs<Apply>,
@@ -584,6 +634,7 @@ impl App {
             ui_scopes: screens::declared().1,
             scr: None,
             card_drag: None,
+            col_drag: None,
             msg: (err.clone(), !err.is_empty()),
             busy: None,
             jobs: Jobs::default(),
@@ -863,6 +914,13 @@ impl App {
         self.detail_err = None;
         self.projects = None;
         self.scr = None;
+        (self.card_drag, self.col_drag) = (None, None);
+        // Their ids belong to the Server being left.
+        if matches!(&self.modal, Modal::CardMenu(_))
+            || matches!(&self.modal, Modal::Pick(p) if matches!(p.kind, PickKind::CardAssignee(_) | PickKind::MoveColumn(_) | PickKind::MoveScope(_)))
+        {
+            self.modal = Modal::None;
+        }
         self.dcache.clear();
         self.nav.clear();
         self.pending = None;
@@ -1628,19 +1686,20 @@ impl App {
             }
             _ => {}
         }
-        if let Some((from, _)) = self.card_drag
-            && m.kind == MouseEventKind::Up(MouseButton::Left)
-        {
-            self.card_drag = None;
-            if let Some(Hit::Card(c, _) | Hit::Column(c)) = self.hit_at(m.column, m.row)
-                && c != from
-                && matches!(self.modal, Modal::None)
-            {
-                self.begin_move_column(c);
-            }
+        if self.drag_board(&m) {
             return;
         }
         let Some(h) = self.hit_at(m.column, m.row) else { return };
+        if m.kind == MouseEventKind::Down(MouseButton::Right) {
+            if let (Hit::Card(c, r), Modal::None) = (&h, &self.modal) {
+                self.open_card_menu(*c, *r, (m.column, m.row));
+            }
+            return;
+        }
+        if let (Hit::ColBorder(l, r), MouseEventKind::Down(MouseButton::Left)) = (&h, m.kind) {
+            self.col_drag = Some((*l, *r));
+            return;
+        }
         if matches!(h, Hit::Divider) && m.kind == MouseEventKind::Down(MouseButton::Left) {
             self.dragging = true;
             return;
@@ -1667,6 +1726,11 @@ impl App {
     }
 
     fn click(&mut self, h: Hit, dbl: bool) {
+        // A click anywhere else only closes the card menu.
+        if matches!(self.modal, Modal::CardMenu(_)) && !matches!(h, Hit::MenuRow(_)) {
+            self.modal = Modal::None;
+            return;
+        }
         match h {
             Hit::Key(c) => self.key(KeyEvent::new(c, KeyModifiers::NONE)),
             Hit::Page(d) => self.goto_page(d),
@@ -1756,15 +1820,27 @@ impl App {
                     s.col = c;
                     s.row = r;
                 }
-                self.card_drag = Some((c, r));
                 if dbl {
                     self.card_open();
+                } else if let (Some((x, y)), Some(id)) = (self.last_click.map(|l| (l.1, l.2)), self.card().map(|c| c.0.id))
+                    && let Some(at) = self.hits.borrow().iter().rev().find(|(a, h)| contains(*a, x, y) && matches!(h, Hit::Card(..))).map(|h| h.0)
+                {
+                    self.card_drag = Some(CardDrag { id, from: (x, y), at: (x, y), grab: (x - at.x, y - at.y), width: at.width, moved: false });
                 }
             }
+            Hit::ColHead(c) => {
+                self.select_column(c);
+                if dbl {
+                    self.toggle_wide(c);
+                }
+            }
+            Hit::Fold(c) => self.toggle_fold(c),
+            Hit::MenuRow(i) => self.menu_choose(i),
             Hit::Column(c) => self.select_column(c),
             Hit::ScreenTab(i) => self.open_screen(i),
             Hit::IssueLink(id) => self.follow_link(id),
-            Hit::PickArea | Hit::TreeArea | Hit::Divider | Hit::None => {}
+            Hit::PickArea | Hit::TreeArea | Hit::Divider | Hit::ColBorder(..) => {}
+            Hit::None => {}
         }
     }
 
@@ -1795,7 +1871,10 @@ impl App {
                 }
             }
             (Modal::None, Hit::ListArea | Hit::Row(_) | Hit::Header(_)) => self.issues.sel = mv(self.issues.sel, self.issues.rows.len()),
-            (Modal::None, Hit::Card(..) | Hit::Column(_)) => self.move_row(d.signum()),
+            (Modal::None, Hit::Card(c, _) | Hit::Column(c) | Hit::ColHead(c)) => {
+                self.select_column(c);
+                self.move_row(d.signum());
+            }
             _ => {}
         }
     }
@@ -1833,6 +1912,9 @@ impl App {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             self.quit = true;
             return;
+        }
+        if k.code == KeyCode::Esc && self.card_drag.take().is_some_and(|d| d.moved) {
+            return self.ok("Drag cancelled");
         }
         if !matches!(self.modal, Modal::None) {
             return self.key_modal(k);
@@ -1880,6 +1962,7 @@ impl App {
 
     /// `C`: the popup over whatever is on screen, the active Connection selected, every Connection checked.
     fn open_conns(&mut self) {
+        (self.card_drag, self.col_drag) = (None, None);
         self.conns = Some(Default::default());
         self.msg = (String::new(), false); // the popup's status line is about Connections only
         self.conn_sel = self.cfg.connections.iter().position(|c| c.name == self.cfg.active).unwrap_or(0);
@@ -2305,14 +2388,7 @@ impl App {
                 Ok(all) => all,
                 Err(e) => return app.fail(format!("Cannot load project members: {e}")),
             };
-            let mut items = vec![("(unassigned)".to_string(), String::new())];
-            for x in all {
-                let u = if x["user"].is_null() { &x["group"] } else { &x["user"] };
-                let (n, id) = (s(&u["name"]), u["id"].to_string());
-                if !items.iter().any(|i| i.1 == id) && !n.is_empty() {
-                    items.push((if x["user"].is_null() { format!("{n} (group)") } else { n }, id));
-                }
-            }
+            let items = member_items(all);
             app.modal = Modal::Pick(Pick::new("Assign to", items, PickKind::Assignee));
         });
     }
@@ -2518,6 +2594,22 @@ impl App {
         let m = std::mem::replace(&mut self.modal, Modal::None);
         match m {
             Modal::None => {}
+            Modal::CardMenu(mut menu) => {
+                let n = menu.items.len();
+                match k.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Down | KeyCode::Char('j') => menu.sel = (menu.sel + 1) % n,
+                    KeyCode::Up | KeyCode::Char('k') => menu.sel = (menu.sel + n - 1) % n,
+                    code => {
+                        let at = if code == KeyCode::Enter { Some(menu.sel) } else { menu.items.iter().position(|i| i.1 == code) };
+                        if let Some(i) = at {
+                            self.modal = Modal::CardMenu(menu);
+                            return self.menu_choose(i);
+                        }
+                    }
+                }
+                self.modal = Modal::CardMenu(menu);
+            }
             Modal::Scopes(mut v) => {
                 let rows = v.rows();
                 let last = rows.len().saturating_sub(1);
@@ -3035,9 +3127,18 @@ impl App {
                     self.open_screen(i);
                 }
             }
-            PickKind::MoveColumn => {
-                if let Ok(i) = val.parse() {
-                    self.begin_move_column(i);
+            PickKind::MoveColumn(id) => {
+                // A reload may have landed since the list opened: find both again.
+                let card = self.board().and_then(|b| find_card(b, id));
+                let to = self.board().and_then(|b| b.columns.iter().position(|c| c.value == val));
+                let (Some((c, r)), Some(to)) = (card, to) else {
+                    return self.fail(format!("The board changed, #{id} was not moved"));
+                };
+                if let Some(s) = self.scr.as_mut() {
+                    (s.col, s.row) = (c, r);
+                }
+                if to != c {
+                    self.begin_move_column(to);
                 }
             }
             PickKind::MoveScope(id) => {
@@ -3045,14 +3146,10 @@ impl App {
                 let (value, name) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
                 let command = self.scr.as_ref().and_then(|s| s.scope.as_ref().and_then(|x| x.decl.mv.clone()));
                 if let Some(command) = command {
-                    self.confirm_move(MoveReq { command, id, value, what: format!("#{id} → {name}") });
+                    self.run_move(MoveReq { command, id, value, order: None, what: format!("#{id} → {name}") }, false);
                 }
             }
-            PickKind::ConfirmMove(req) => {
-                if val == "y" {
-                    self.run_move(req);
-                }
-            }
+            PickKind::CardAssignee(id) => self.assign_card(id, &val, &label),
             PickKind::Attachment => {
                 let mut v = val.splitn(3, '\n');
                 let id = v.next().and_then(|x| x.parse().ok()).unwrap_or(0);
@@ -3127,7 +3224,12 @@ impl App {
         let Some(decl) = self.ui_screens.get(idx).cloned() else { return };
         let Some(project) = self.filters.project.clone() else { return };
         let scope = self.filters.scope.clone();
-        self.scr = Some(ScreenState { decl, idx, project, scope, data: None, err: None, rx: None, started: Instant::now(), col: 0, row: 0, top: Cell::new(0), left: Cell::new(0) });
+        let (folded, wide) = match self.scr.take() {
+            Some(s) if s.decl == decl => (s.folded, s.wide),
+            _ => Default::default(),
+        };
+        self.card_drag = None;
+        self.scr = Some(ScreenState { decl, idx, project, scope, data: None, err: None, rx: None, started: Instant::now(), col: 0, row: 0, top: Cell::new(0), left: Cell::new(0), folded, wide, drawn: Default::default() });
         self.view = View::Screens;
         self.reload_screen();
     }
@@ -3141,6 +3243,16 @@ impl App {
             }
             s.err = None;
             s.data = None; // never keep drawing the previous sprint's cards while the new ones load
+            self.card_drag = None;
+            s.started = Instant::now();
+            s.rx = Some(screens::spawn_load(s.decl.clone(), s.project.0, s.scope.as_ref().map(|x| x.value.clone()).unwrap_or_default(), conn));
+        }
+    }
+
+    /// Loads the same Screen again and keeps what is drawn until the answer arrives.
+    fn refresh_screen(&mut self) {
+        let conn = self.cfg.active.clone();
+        if let Some(s) = self.scr.as_mut() {
             s.started = Instant::now();
             s.rx = Some(screens::spawn_load(s.decl.clone(), s.project.0, s.scope.as_ref().map(|x| x.value.clone()).unwrap_or_default(), conn));
         }
@@ -3148,6 +3260,7 @@ impl App {
 
     /// Applies a finished load; true when something changed on screen.
     fn poll_screen(&mut self) -> bool {
+        let selected = self.card().map(|c| c.0.id);
         let Some(s) = self.scr.as_mut() else { return false };
         let Some(rx) = &s.rx else { return false };
         match rx.try_recv() {
@@ -3157,6 +3270,9 @@ impl App {
                     Ok(d) => {
                         s.err = None;
                         if let Data::Board(b) = &d {
+                            if let Some((c, r)) = selected.and_then(|id| find_card(b, id)) {
+                                (s.col, s.row) = (c, r);
+                            }
                             s.col = s.col.min(b.columns.len().saturating_sub(1));
                             if b.columns.get(s.col).is_none_or(|c| c.items.is_empty())
                                 && let Some(first) = b.columns.iter().position(|c| !c.items.is_empty())
@@ -3238,6 +3354,12 @@ impl App {
             KeyCode::Char('r') => self.reload_screen(),
             KeyCode::Down | KeyCode::Char('j') => self.move_row(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_row(-1),
+            KeyCode::Char('a') => self.assign_menu(),
+            KeyCode::Char('J') => self.shift_card(1),
+            KeyCode::Char('K') => self.shift_card(-1),
+            KeyCode::Char('y') => self.copy_card(),
+            KeyCode::Char('z') if ncols > 0 => self.toggle_fold(cur),
+            KeyCode::Char('w') if ncols > 0 => self.toggle_wide(cur),
             KeyCode::Left | KeyCode::Char('h') if cur > 0 => self.select_column(cur - 1),
             KeyCode::Right | KeyCode::Char('l') if cur + 1 < ncols => self.select_column(cur + 1),
             KeyCode::Enter => self.card_open(),
@@ -3259,20 +3381,31 @@ impl App {
             return self.fail("No card selected");
         };
         let Some(b) = self.board() else { return };
-        let items = b.columns.iter().enumerate().filter(|(i, _)| *i != from).map(|(i, c)| (c.title.clone(), i.to_string())).collect();
+        let items = b.columns.iter().enumerate().filter(|(i, _)| *i != from).map(|(_, c)| (c.title.clone(), c.value.clone())).collect();
         let title = format!("Move #{} to column", item.id);
-        self.modal = Modal::Pick(Pick::new(title, items, PickKind::MoveColumn));
+        self.modal = Modal::Pick(Pick::new(title, items, PickKind::MoveColumn(item.id)));
     }
 
     fn begin_move_column(&mut self, to: usize) {
+        self.move_to(to, None);
+    }
+
+    /// The selected card to column `to`; with `at`, to that place among the column's other cards, and the order is sent.
+    fn move_to(&mut self, to: usize, at: Option<usize>) {
         let Some(s) = self.scr.as_ref() else { return };
         let Some(command) = s.decl.mv.clone() else {
             return self.fail("This screen declares no move");
         };
         let (Some((item, from)), Some(b)) = (self.card(), self.board()) else { return };
         let (Some(a), Some(z)) = (b.columns.get(from), b.columns.get(to)) else { return };
-        let req = MoveReq { command, id: item.id, value: z.value.clone(), what: format!("#{}: {} → {}", item.id, a.title, z.title) };
-        self.confirm_move(req);
+        let order = at.map(|at| {
+            let mut ids: Vec<i64> = z.items.iter().map(|i| i.id).filter(|&i| i != item.id).collect();
+            ids.insert(at.min(ids.len()), item.id);
+            ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+        });
+        let what = if from == to { format!("#{} within {}", item.id, a.title) } else { format!("#{}: {} → {}", item.id, a.title, z.title) };
+        let req = MoveReq { command, id: item.id, value: z.value.clone(), order, what };
+        self.run_move(req, true);
     }
 
     fn pick_move_scope(&mut self) {
@@ -3301,22 +3434,261 @@ impl App {
         );
     }
 
-    fn confirm_move(&mut self, req: MoveReq) {
-        let items = vec![("Move".to_string(), "y".to_string()), ("Cancel".to_string(), "n".to_string())];
-        self.modal = Modal::Pick(Pick::new(format!("Move {}", req.what), items, PickKind::ConfirmMove(req)));
-    }
-
-    /// One write, never retried; the board and the list are reloaded so the Server's copy is what is shown.
-    fn run_move(&mut self, req: MoveReq) {
+    /// One write, never retried. A verified answer is the Server's copy, so the card is put where it says; the board and
+    /// the list are reloaded behind it.
+    fn run_move(&mut self, req: MoveReq, column: bool) {
         self.busy(&format!("Moving {}…", req.what));
-        let r = screens::call(&req.command, json!({"id": req.id, "value": req.value}), true, &self.cfg.active.clone());
+        let mut args = json!({"id": req.id, "value": req.value});
+        if let Some(o) = &req.order {
+            args["order"] = json!(o);
+        }
+        let r = screens::call(&req.command, args, true, &self.cfg.active.clone());
         self.busy = None;
-        self.reload_screen();
+        if matches!(&r, Ok(v) if v["verified"] == json!(true)) {
+            let at = req.order.as_ref().and_then(|o| o.split(',').position(|i| i == req.id.to_string()));
+            self.place_card(req.id, column.then_some(req.value.as_str()), at);
+        }
+        self.refresh_screen();
         self.load_issues();
         match r {
             Ok(v) if v["verified"] == json!(true) => self.ok(format!("Moved {}", req.what)),
-            Ok(v) => self.fail(format!("Moved {}, but the Server shows something else ({}): see the reloaded board", req.what, v["mismatched"])),
-            Err(e) => self.fail(format!("Move refused: {e}")),
+            Ok(v) if v["mismatched"] == json!(["position"]) => self.fail(format!("Order not saved: {}", req.what)),
+            Ok(_) => self.fail(format!("Not moved: {} (the Server shows something else; the workflow may not allow it)", req.what)),
+            Err(e) => self.fail(format!("Move failed, check the reloaded board: {e}")),
+        }
+    }
+
+    /// Puts a card into the column with this value, or takes it off the board (`None`: it left the Scope).
+    fn place_card(&mut self, id: i64, to: Option<&str>, at: Option<usize>) {
+        let Some(s) = self.scr.as_mut() else { return };
+        let Some(Data::Board(b)) = s.data.as_mut() else { return };
+        let Some((c, r)) = find_card(b, id) else { return };
+        let item = b.columns[c].items.remove(r);
+        if let Some(z) = to.and_then(|v| b.columns.iter().position(|x| x.value == v)) {
+            let at = at.unwrap_or(usize::MAX).min(b.columns[z].items.len());
+            b.columns[z].items.insert(at, item);
+            (s.col, s.row) = (z, at);
+        } else {
+            s.row = s.row.min(b.columns[s.col].items.len().saturating_sub(1));
+        }
+    }
+
+    /// True when the event belonged to a card or a column border being dragged.
+    fn drag_board(&mut self, m: &MouseEvent) -> bool {
+        if let Some((l, r)) = self.col_drag {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => self.resize_columns(l, r, m.column),
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.col_drag = None;
+                    self.save_cfg();
+                }
+                _ => self.col_drag = None,
+            }
+            return true;
+        }
+        let Some(mut d) = self.card_drag else { return false };
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                d.at = (m.column, m.row);
+                d.moved |= d.at != d.from;
+                self.card_drag = Some(d);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.card_drag = None;
+                if d.moved && self.view == View::Screens && matches!(self.modal, Modal::None) {
+                    self.drop_card(d.id, m.column, m.row);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The column drawn at screen column `x`.
+    pub fn column_at(&self, x: u16) -> Option<usize> {
+        self.drawn_at(x).map(|d| d.col)
+    }
+
+    fn drawn_at(&self, x: u16) -> Option<Drawn> {
+        self.scr.as_ref()?.drawn.borrow().iter().find(|d| x >= d.x && x < d.x + d.width).copied()
+    }
+
+    /// Where a card let go at this point would go: (column, index among its cards, the held one included). The upper
+    /// half of a card means before it, the lower half after it.
+    pub fn drop_slot(&self, x: u16, y: u16) -> Option<(usize, usize)> {
+        let d = self.drawn_at(x)?;
+        let len = self.board()?.columns.get(d.col)?.items.len();
+        let per = crate::screens_ui::CARD_H + 1;
+        let below = y.saturating_sub(d.y);
+        Some((d.col, (d.first + usize::from((below + per - crate::screens_ui::CARD_H / 2) / per)).min(len)))
+    }
+
+    fn drop_card(&mut self, id: i64, x: u16, y: u16) {
+        let Some((from, row)) = self.board().and_then(|b| find_card(b, id)) else { return };
+        let Some((to, mut at)) = self.drop_slot(x, y) else { return };
+        if let Some(s) = self.scr.as_mut() {
+            (s.col, s.row) = (from, row);
+        }
+        if !self.scr.as_ref().is_some_and(|s| s.decl.ordered) {
+            if to != from {
+                self.begin_move_column(to);
+            }
+            return;
+        }
+        if to == from {
+            // The held card leaves its place before it is put back.
+            at -= usize::from(at > row);
+            if at == row {
+                return;
+            }
+        }
+        self.move_to(to, Some(at));
+    }
+
+    /// J/K: the selected card one place down or up in its column.
+    fn shift_card(&mut self, d: isize) {
+        if !self.scr.as_ref().is_some_and(|s| s.decl.ordered) {
+            return self.fail("This board keeps no card order");
+        }
+        let Some((_, c)) = self.card() else {
+            return self.fail("No card selected");
+        };
+        let row = self.scr.as_ref().map_or(0, |s| s.row);
+        let len = self.board().map_or(0, |b| b.columns[c].items.len());
+        if let Some(at) = row.checked_add_signed(d).filter(|&at| at < len) {
+            self.move_to(c, Some(at));
+        }
+    }
+
+    fn column_width_key(&self, c: usize) -> Option<String> {
+        Some(format!("{}/{}", self.cfg.active, self.board()?.columns.get(c)?.value))
+    }
+
+    /// Moves the border between two drawn columns to screen column `x`.
+    fn resize_columns(&mut self, l: usize, r: usize, x: u16) {
+        let Some(s) = self.scr.as_mut() else { return };
+        s.wide = None;
+        let drawn = s.drawn.borrow().clone();
+        let find = |c| drawn.iter().find(|d| d.col == c).copied();
+        let (Some(a), Some(z)) = (find(l), find(r)) else { return };
+        let both = a.width + z.width;
+        if both < 2 * crate::screens_ui::MIN_DRAG {
+            return;
+        }
+        let left = (x.saturating_sub(a.x) + 1).clamp(crate::screens_ui::MIN_DRAG, both - crate::screens_ui::MIN_DRAG);
+        // Every column on screen gets its drawn width, so only the two sides of this border move.
+        let folded: Vec<usize> = self.board().map_or(vec![], |b| self.scr.as_ref().map_or(vec![], |s| (0..b.columns.len()).filter(|&i| s.is_folded(&b.columns[i])).collect()));
+        for Drawn { col: c, width: w, .. } in drawn {
+            let w = if c == l { left } else if c == r { both - left } else { w };
+            if !folded.contains(&c)
+                && let Some(k) = self.column_width_key(c)
+            {
+                self.cfg.board_widths.insert(k, w);
+            }
+        }
+    }
+
+    fn toggle_fold(&mut self, c: usize) {
+        let Some(col) = self.board().and_then(|b| b.columns.get(c)).cloned() else { return };
+        if let Some(s) = self.scr.as_mut() {
+            let folded = !s.is_folded(&col);
+            s.folded.insert(col.value.clone(), folded);
+            if folded && s.wide.as_ref() == Some(&col.value) {
+                s.wide = None;
+            }
+        }
+        self.select_column(c);
+    }
+
+    fn toggle_wide(&mut self, c: usize) {
+        let Some(col) = self.board().and_then(|b| b.columns.get(c)).cloned() else { return };
+        if let Some(s) = self.scr.as_mut() {
+            s.folded.insert(col.value.clone(), false);
+            s.wide = (s.wide.as_ref() != Some(&col.value)).then_some(col.value);
+        }
+    }
+
+    fn open_card_menu(&mut self, c: usize, r: usize, at: (u16, u16)) {
+        if let Some(s) = self.scr.as_mut() {
+            (s.col, s.row) = (c, r);
+        }
+        let Some(s) = self.scr.as_ref() else { return };
+        let Some((item, _)) = self.card() else { return };
+        let mut items = vec![("Open issue", KeyCode::Enter)];
+        if s.decl.mv.is_some() {
+            items.push(("Move to status…", KeyCode::Char('m')));
+        }
+        if s.scope.as_ref().is_some_and(|x| x.decl.mv.is_some()) {
+            items.push(("Move to scope…", KeyCode::Char('s')));
+        }
+        items.push(("Assign to…", KeyCode::Char('a')));
+        items.push(("Copy #id subject", KeyCode::Char('y')));
+        if self.herdr {
+            items.push(("Work with agent", KeyCode::Char('g')));
+        }
+        self.modal = Modal::CardMenu(CardMenu { id: item.id, at, sel: 0, items });
+    }
+
+    fn menu_choose(&mut self, i: usize) {
+        let Modal::CardMenu(menu) = std::mem::replace(&mut self.modal, Modal::None) else { return };
+        let Some(&(_, code)) = menu.items.get(i) else { return };
+        // A background reload may have moved the card since the menu opened.
+        let Some((c, r)) = self.board().and_then(|b| find_card(b, menu.id)) else {
+            return self.fail(format!("#{} is no longer on the board", menu.id));
+        };
+        if let Some(s) = self.scr.as_mut() {
+            (s.col, s.row) = (c, r);
+        }
+        if code == KeyCode::Char('g') {
+            self.card_open();
+            if self.detail.as_ref().is_none_or(|d| d.id != menu.id) {
+                return self.ok(format!("Opening #{}: press g when it is loaded", menu.id));
+            }
+            return self.pick_agent();
+        }
+        self.key_screens(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn copy_card(&mut self) {
+        let Some(line) = self.card().map(|(c, _)| format!("#{} {}", c.id, c.title)) else { return };
+        match agent::copy(&line) {
+            Ok(()) => self.ok(format!("Copied {line}")),
+            Err(e) => self.fail(format!("Cannot copy: {e}")),
+        }
+    }
+
+    fn assign_menu(&mut self) {
+        let Some(id) = self.card().map(|c| c.0.id) else {
+            return self.fail("No card selected");
+        };
+        // The card's own Project: a shared Scope holds Issues of several.
+        self.pick_later(
+            "Loading assignable users…",
+            move |c| {
+                let pid = c.get(&format!("/issues/{id}.json"), &[]).map_err(|e| e.to_string())?["issue"]["project"]["id"].as_i64().unwrap_or(0);
+                all_pages(c, &format!("/projects/{pid}/memberships.json"), "memberships").map_err(|e| e.to_string())
+            },
+            move |app, r| match r {
+                Ok(all) => app.modal = Modal::Pick(Pick::new(format!("Assign #{id} to"), member_items(all), PickKind::CardAssignee(id))),
+                Err(e) => app.fail(format!("Cannot load project members: {e}")),
+            },
+        );
+    }
+
+    fn assign_card(&mut self, id: i64, val: &str, label: &str) {
+        let v = val.parse::<i64>().map(Value::from).unwrap_or(Value::String(String::new()));
+        self.busy(&format!("Assigning #{id}…"));
+        let put = self.client.as_ref().map(|c| c.put(&format!("/issues/{id}.json"), json!({"issue": {"assigned_to_id": v}})));
+        let now = self.client.as_ref().and_then(|c| c.get(&format!("/issues/{id}.json"), &[]).ok());
+        self.busy = None;
+        self.refresh_screen();
+        self.load_issues();
+        match put {
+            Some(Ok(_)) if now.is_some_and(|n| n["issue"]["assigned_to"]["id"].as_i64() == val.parse().ok()) => self.ok(format!("#{id}: assignee → {label}")),
+            Some(Ok(_)) => self.fail(format!("#{id}: assignee not verified, see the reloaded board")),
+            Some(Err(e)) => self.fail(format!("#{id}: {e}")),
+            None => {}
         }
     }
 
@@ -3333,6 +3705,23 @@ impl App {
             }
         }
     }
+}
+
+fn member_items(all: Vec<Value>) -> Vec<(String, String)> {
+    let mut items = vec![("(unassigned)".to_string(), String::new())];
+    for x in all {
+        let u = if x["user"].is_null() { &x["group"] } else { &x["user"] };
+        let (n, id) = (s(&u["name"]), u["id"].to_string());
+        if !items.iter().any(|i| i.1 == id) && !n.is_empty() {
+            items.push((if x["user"].is_null() { format!("{n} (group)") } else { n }, id));
+        }
+    }
+    items
+}
+
+/// (column, row) of an Issue on a Board.
+pub fn find_card(b: &screens::Board, id: i64) -> Option<(usize, usize)> {
+    b.columns.iter().enumerate().find_map(|(c, col)| col.items.iter().position(|i| i.id == id).map(|r| (c, r)))
 }
 
 fn live_for(a: &Assoc, live: &[Live]) -> Option<Live> {
