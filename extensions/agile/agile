@@ -443,7 +443,8 @@ def move_status(args):
     # A missing issue or module is the Server's refusal before anything is written.
     have = {i: agile_data(i).get("position") for i in order or [issue_id]}
     issue = rest("GET", "/issues/%d.json" % issue_id)["issue"]
-    if (issue.get("status") or {}).get("id") != status:
+    changed = (issue.get("status") or {}).get("id") != status
+    if changed:
         rest("PUT", "/issues/%d.json" % issue_id, body={"issue": {"status_id": status}})
         issue = rest("GET", "/issues/%d.json" % issue_id)["issue"]
     got = (issue.get("status") or {}).get("id")
@@ -457,7 +458,7 @@ def move_status(args):
         try:
             rest("PUT", "/issues/%d.json" % i, body={"issue": {"agile_data_attributes": {"position": n}}})
         except Fail:
-            if i == issue_id:
+            if i == issue_id and not changed:  # after a status write, a refusal would read as nothing written
                 raise
             saved = False  # as the plugin's board: a card the user may not edit keeps its position
     if order:
@@ -684,7 +685,7 @@ def board(args):
                 "progress": i.get("done_ratio", 0),
                 "targets": [str(x) for x in moves.get(((i.get("tracker") or {}).get("id"), i["status"]["id"]), [])]}
         if a.get("story_points") is not None:
-            item["badge"] = str(a["story_points"])
+            item["badge"] = "%ssp" % a["story_points"]
         col["items"].append(item)
     closed = {str(x["id"]) for x in statuses if x["closed"]}
     done = sum(len(c["items"]) for c in cols if c["value"] in closed)

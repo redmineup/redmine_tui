@@ -203,7 +203,7 @@ pub enum PickKind {
     Attachment,
     Scope,
     Screen,
-    MoveColumn,
+    MoveColumn(i64),
     MoveScope(i64),
     CardAssignee(i64),
 }
@@ -914,6 +914,13 @@ impl App {
         self.detail_err = None;
         self.projects = None;
         self.scr = None;
+        (self.card_drag, self.col_drag) = (None, None);
+        // Their ids belong to the Server being left.
+        if matches!(&self.modal, Modal::CardMenu(_))
+            || matches!(&self.modal, Modal::Pick(p) if matches!(p.kind, PickKind::CardAssignee(_) | PickKind::MoveColumn(_) | PickKind::MoveScope(_)))
+        {
+            self.modal = Modal::None;
+        }
         self.dcache.clear();
         self.nav.clear();
         self.pending = None;
@@ -1719,6 +1726,11 @@ impl App {
     }
 
     fn click(&mut self, h: Hit, dbl: bool) {
+        // A click anywhere else only closes the card menu.
+        if matches!(self.modal, Modal::CardMenu(_)) && !matches!(h, Hit::MenuRow(_)) {
+            self.modal = Modal::None;
+            return;
+        }
         match h {
             Hit::Key(c) => self.key(KeyEvent::new(c, KeyModifiers::NONE)),
             Hit::Page(d) => self.goto_page(d),
@@ -1828,11 +1840,7 @@ impl App {
             Hit::ScreenTab(i) => self.open_screen(i),
             Hit::IssueLink(id) => self.follow_link(id),
             Hit::PickArea | Hit::TreeArea | Hit::Divider | Hit::ColBorder(..) => {}
-            Hit::None => {
-                if matches!(self.modal, Modal::CardMenu(_)) {
-                    self.modal = Modal::None;
-                }
-            }
+            Hit::None => {}
         }
     }
 
@@ -1954,6 +1962,7 @@ impl App {
 
     /// `C`: the popup over whatever is on screen, the active Connection selected, every Connection checked.
     fn open_conns(&mut self) {
+        (self.card_drag, self.col_drag) = (None, None);
         self.conns = Some(Default::default());
         self.msg = (String::new(), false); // the popup's status line is about Connections only
         self.conn_sel = self.cfg.connections.iter().position(|c| c.name == self.cfg.active).unwrap_or(0);
@@ -3118,9 +3127,18 @@ impl App {
                     self.open_screen(i);
                 }
             }
-            PickKind::MoveColumn => {
-                if let Ok(i) = val.parse() {
-                    self.begin_move_column(i);
+            PickKind::MoveColumn(id) => {
+                // A reload may have landed since the list opened: find both again.
+                let card = self.board().and_then(|b| find_card(b, id));
+                let to = self.board().and_then(|b| b.columns.iter().position(|c| c.value == val));
+                let (Some((c, r)), Some(to)) = (card, to) else {
+                    return self.fail(format!("The board changed, #{id} was not moved"));
+                };
+                if let Some(s) = self.scr.as_mut() {
+                    (s.col, s.row) = (c, r);
+                }
+                if to != c {
+                    self.begin_move_column(to);
                 }
             }
             PickKind::MoveScope(id) => {
@@ -3363,9 +3381,9 @@ impl App {
             return self.fail("No card selected");
         };
         let Some(b) = self.board() else { return };
-        let items = b.columns.iter().enumerate().filter(|(i, _)| *i != from).map(|(i, c)| (c.title.clone(), i.to_string())).collect();
+        let items = b.columns.iter().enumerate().filter(|(i, _)| *i != from).map(|(_, c)| (c.title.clone(), c.value.clone())).collect();
         let title = format!("Move #{} to column", item.id);
-        self.modal = Modal::Pick(Pick::new(title, items, PickKind::MoveColumn));
+        self.modal = Modal::Pick(Pick::new(title, items, PickKind::MoveColumn(item.id)));
     }
 
     fn begin_move_column(&mut self, to: usize) {
@@ -3436,7 +3454,7 @@ impl App {
             Ok(v) if v["verified"] == json!(true) => self.ok(format!("Moved {}", req.what)),
             Ok(v) if v["mismatched"] == json!(["position"]) => self.fail(format!("Order not saved: {}", req.what)),
             Ok(_) => self.fail(format!("Not moved: {} (the Server shows something else; the workflow may not allow it)", req.what)),
-            Err(e) => self.fail(format!("Move refused: {e}")),
+            Err(e) => self.fail(format!("Move failed, check the reloaded board: {e}")),
         }
     }
 
@@ -3624,6 +3642,9 @@ impl App {
         }
         if code == KeyCode::Char('g') {
             self.card_open();
+            if self.detail.as_ref().is_none_or(|d| d.id != menu.id) {
+                return self.ok(format!("Opening #{}: press g when it is loaded", menu.id));
+            }
             return self.pick_agent();
         }
         self.key_screens(KeyEvent::new(code, KeyModifiers::NONE));

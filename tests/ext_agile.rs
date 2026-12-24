@@ -432,7 +432,7 @@ fn the_board_shows_only_the_statuses_its_cards_have_or_may_move_to() {
     assert_eq!(new["value"], "1");
     let item = &new["items"][0];
     assert_eq!(item["id"], 1);
-    assert_eq!(item["badge"], "5");
+    assert_eq!(item["badge"], "5sp");
     assert_eq!(item["color"], "blue");
     assert!(item["kind"].is_string() && item["targets"].is_array());
     assert!(r["subtitle"].as_str().unwrap().contains("0/1 done"));

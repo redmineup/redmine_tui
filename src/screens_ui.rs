@@ -305,11 +305,7 @@ fn card_lines(
     quiet: Style,
 ) -> Vec<Line<'static>> {
     let inner = w.saturating_sub(2);
-    let badge = item
-        .badge
-        .as_ref()
-        .map(|b| format!("{b}sp"))
-        .unwrap_or_default();
+    let badge = item.badge.clone().unwrap_or_default();
     let id = format!("#{}", item.id);
     // Where the whole tracker name does not fit, its first letter.
     let kind = item.kind.as_deref().unwrap_or("");
@@ -588,7 +584,8 @@ fn board(f: &mut Frame, a: Rect, app: &App, s: &ScreenState, b: &Board) {
         let y =
             d.at.1
                 .saturating_sub(d.grab.1)
-                .clamp(a.y, a.bottom().saturating_sub(CARD_H));
+                .min(a.bottom().saturating_sub(CARD_H))
+                .max(a.y); // a body shorter than a card
         let ra = Rect {
             x,
             y,

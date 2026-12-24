@@ -1,9 +1,9 @@
 # agile extension
 
-Agile plugin (RedmineUP): sprints, the Agile data of an issue (story points, sprint, color) and the history of issues. Register by absolute path:
+Agile plugin (RedmineUP): sprints, the Agile data of an issue (story points, sprint, color) and the history of issues. Register by absolute path (the Board and a card move read every card, so give a large sprint more than the default 10 s):
 
 ```sh
-redmine_tui --profile operator ext register agile "$PWD/extensions/agile/agile"
+redmine_tui --profile operator ext register agile "$PWD/extensions/agile/agile" --timeout-ms 60000
 redmine_tui commands --resource agile
 redmine_tui ext run agile.card --args '{"issue_id":46660}'
 ```
